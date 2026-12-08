@@ -1,0 +1,22 @@
+amora 0.2.2
+SPDX-License-Identifier: GPL-3.0-only
+
+amora is a native Windows fork of qView, with inspiration from
+Fovelle. The project used the qView 7.0 and Fovelle 1.5.2 source snapshots
+as references. See LICENSE for the GNU General Public License version 3.
+
+Copyright © jurplel and qView contributors.
+https://github.com/jurplel/qView
+
+Fovelle by inostarlin-passion incorporates work by jdpurcell/qView.
+https://github.com/inostarlin-passion/Fovelle
+https://github.com/jdpurcell/qView
+
+The app uses the Windows Imaging Component and Shell as operating system
+components. LibRaw 0.22.3 is distributed under its LGPL option. libwebp
+1.6.0 is distributed under its BSD-style terms and patent grant. The exact
+sources and hashes are pinned in CMakeLists.txt.
+
+The LLVM-MinGW distribution license is included for builds made with
+that toolchain. The tested toolchain release and upstream sources are at
+https://github.com/mstorsjo/llvm-mingw/releases/tag/20260616.
