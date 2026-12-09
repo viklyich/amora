@@ -1,5 +1,5 @@
 <p align=center>
-    <img alt="Screenshot" src="https://raw.githubusercontent.com/viklyich/amora/refs/heads/main/amora/res/amora.ico">
+    <img alt="Screenshot" src="https://github.com/viklyich/amora/blob/main/amora/res/amora.ico">
 </p>
 
 <h1 align=center>amora</h1>
@@ -11,7 +11,7 @@
 </h4>
 
 <p align=center>
-    <img alt="Screenshot" src="https://raw.githubusercontent.com/viklyich/amora/refs/heads/main/Screenshot.png">
+    <img alt="Screenshot" src="https://github.com/viklyich/amora/blob/main/Screenshot.png">
 </p>
 
 Graphics by Twitter/Twemoji, licensed under CC BY 4.0. <a href="https://github.com/twitter/twemoji/blob/master/LICENSE-GRAPHICS">Twitter License</a>.
