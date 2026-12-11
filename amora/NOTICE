@@ -1,4 +1,4 @@
-amora 0.2.2
+amora
 SPDX-License-Identifier: GPL-3.0-only
 
 amora is a native Windows fork of qView, with inspiration from
@@ -14,9 +14,10 @@ https://github.com/jdpurcell/qView
 
 The app uses the Windows Imaging Component and Shell as operating system
 components. LibRaw 0.22.3 is distributed under its LGPL option. libwebp
-1.6.0 is distributed under its BSD-style terms and patent grant. The exact
-sources and hashes are pinned in CMakeLists.txt.
+1.6.0 is distributed under its BSD-style terms and patent grant. zlib is
+distributed under the zlib license. The exact sources and hashes are pinned
+in CMakeLists.txt.
 
 The LLVM-MinGW distribution license is included for builds made with
 that toolchain. The tested toolchain release and upstream sources are at
-https://github.com/mstorsjo/llvm-mingw/releases/tag/20260616.
+https://github.com/mstorsjo/llvm-mingw/releases/tag/20261202.

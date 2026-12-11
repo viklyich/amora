@@ -12,14 +12,19 @@ void checkRaw(int code)
     if (code == LIBRAW_SUCCESS)
         return;
     switch (code) {
-    case LIBRAW_FILE_UNSUPPORTED: throw Failure(Error::unsupported);
+    case LIBRAW_FILE_UNSUPPORTED:
+        throw Failure(Error::unsupported);
     case LIBRAW_TOO_BIG:
-    case LIBRAW_UNSUFFICIENT_MEMORY: throw Failure(Error::tooLarge);
-    case LIBRAW_CANCELLED_BY_CALLBACK: throw Failure(Error::cancelled);
-    default: throw Failure(Error::corrupt);
+    case LIBRAW_UNSUFFICIENT_MEMORY:
+        throw Failure(Error::tooLarge);
+    case LIBRAW_CANCELLED_BY_CALLBACK:
+        throw Failure(Error::cancelled);
+    default:
+        throw Failure(Error::corrupt);
     }
 }
 
+// NOLINTNEXTLINE(misc-const-correctness)
 int onRawProgress(void* context, LibRaw_progress, int, int)
 {
     const auto* options = static_cast<const DecodeOptions*>(context);
@@ -33,8 +38,7 @@ void readNormalOrientation(void* context, int tag, int type, int count, unsigned
     unsigned char value[2]{};
     auto* input = static_cast<LibRaw_abstract_datastream*>(stream);
     if (input->read(value, 1, sizeof(value)) == sizeof(value)) {
-        const bool normal = order == 0x4949 ? value[0] == 1 && value[1] == 0
-                                            : value[0] == 0 && value[1] == 1;
+        const bool normal = order == 0x4949 ? value[0] == 1 && value[1] == 0 : value[0] == 0 && value[1] == 1;
         if (normal)
             *static_cast<bool*>(context) = true;
     }
@@ -44,7 +48,7 @@ std::wstring cameraString(const char* text)
 {
     const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, nullptr, 0);
     if (count > 1) {
-        std::wstring result(count, L'\0');
+        std::wstring result(std::size_t(count), L'\0');
         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, result.data(), count);
         result.pop_back();
         return result;
@@ -60,9 +64,8 @@ std::wstring cameraString(const char* text)
 Image decodeRaw(const std::wstring& path, const std::wstring& format, const DecodeOptions& options)
 {
     Image image;
-    Size processed;
-    unsigned channels{};
-    std::vector<std::uint8_t> sensorPixels;
+    const auto factory = imagingFactory();
+    ComPtr<IWICBitmap> source;
     {
         bool normalOrientationTagged{};
         LibRaw raw;
@@ -85,7 +88,12 @@ Image decodeRaw(const std::wstring& path, const std::wstring& format, const Deco
         image.metadata.format = format + L" (sensor RAW)";
         image.metadata.make = cameraString(raw.imgdata.idata.make);
         image.metadata.model = cameraString(raw.imgdata.idata.model);
-        image.metadata.exposure = exposureLabel(other.shutter);
+        image.metadata.lens = cameraString(raw.imgdata.lens.Lens);
+        image.metadata.focalLength = other.focal_len;
+        image.metadata.aperture = other.aperture;
+        if (raw.imgdata.color.raw_bps <= 32)
+            image.metadata.bitDepth = raw.imgdata.color.raw_bps;
+        setExposure(image.metadata, other.shutter);
         if (other.iso_speed > 0 && other.iso_speed < 1'000'000)
             image.metadata.iso = std::to_wstring(std::lround(other.iso_speed));
         if (other.timestamp > 0) {
@@ -95,12 +103,22 @@ Image decodeRaw(const std::wstring& path, const std::wstring& format, const Deco
                 std::wcsftime(date, std::size(date), L"%Y-%m-%d %H:%M:%S", &captured))
                 image.metadata.captured = date;
         }
+        if (options.metadataOnly) {
+            int width{}, height{}, colors{}, bits{};
+            raw.get_mem_image_format(&width, &height, &colors, &bits);
+            image.size = image.metadata.oriented = {unsigned(width), unsigned(height)};
+            return image;
+        }
 
-        const Size requested = fit(image.metadata.oriented, options.previewBounds);
-        if (raw.imgdata.idata.filters >= 1000 &&
-            image.metadata.oriented.width / 2 >= requested.width &&
+        const Region view = viewOf(image.metadata.oriented, options);
+        const Size shown = previewSize(view.size, 1, options);
+        const Size requested{unsigned(std::uint64_t(image.metadata.oriented.width) * shown.width / view.size.width),
+                             unsigned(std::uint64_t(image.metadata.oriented.height) * shown.height / view.size.height)};
+        if (raw.imgdata.idata.filters >= 1000 && image.metadata.oriented.width / 2 >= requested.width &&
             image.metadata.oriented.height / 2 >= requested.height)
             param.half_size = 1;
+        if (std::uint64_t(requested.width) * 4 < std::uint64_t(image.metadata.oriented.width) * 3)
+            param.user_qual = raw.imgdata.idata.filters >= 1000 ? 2 : 0;
         param.output_color = 1;
         param.output_bps = 8;
         param.gamm[0] = 1.0 / 2.4;
@@ -116,20 +134,22 @@ Image decodeRaw(const std::wstring& path, const std::wstring& format, const Deco
         raw.get_mem_image_format(&width, &height, &colors, &bits);
         if (width <= 0 || height <= 0 || (colors != 1 && colors != 3) || bits != 8)
             throw Failure(Error::unsupported);
-        processed = {unsigned(width), unsigned(height)};
-        channels = unsigned(colors);
+        const Size processed{unsigned(width), unsigned(height)};
         if (!param.half_size)
             image.metadata.oriented = processed;
-        sensorPixels.resize(bufferBytes(processed, channels));
-        checkRaw(raw.copy_mem_image(sensorPixels.data(), width * colors, 1));
+        checkDimensions(processed, maxBufferBytes / unsigned(colors));
+        check(factory->CreateBitmap(processed.width, processed.height,
+                                    colors == 3 ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat8bppGray,
+                                    WICBitmapCacheOnLoad, source.put()));
+        ComPtr<IWICBitmapLock> lock;
+        UINT stride{}, bytes{};
+        BYTE* pixels{};
+        check(source->Lock(nullptr, WICBitmapLockWrite, lock.put()));
+        check(lock->GetStride(&stride));
+        check(lock->GetDataPointer(&bytes, &pixels));
+        checkRaw(raw.copy_mem_image(pixels, int(stride), 1));
     }
-
-    auto factory = imagingFactory();
-    ComPtr<IWICBitmap> source;
-    check(factory->CreateBitmapFromMemory(processed.width, processed.height,
-        channels == 3 ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat8bppGray,
-        processed.width * channels, UINT(sensorPixels.size()), sensorPixels.data(), source.put()));
-    scaleBitmap(factory.get(), source.get(), fit(processed, options.previewBounds), image, options);
+    scaleView(factory.get(), source.get(), nullptr, image, options);
     return image;
 }
 
