@@ -14,4 +14,4 @@
     <img alt="Screenshot" src="https://github.com/viklyich/amora/blob/main/Screenshot.png">
 </p>
 
-Graphics by Twitter/Twemoji, licensed under CC BY 4.0. <a href="https://github.com/twitter/twemoji/blob/master/LICENSE-GRAPHICS">Twitter License</a>.
+Graphics by Twemoji, licensed under CC BY 4.0. <a href="https://github.com/jdecked/twemoji/blob/main/LICENSE-GRAPHICS">Twemoji License</a>.
