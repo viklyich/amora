@@ -1,0 +1,21 @@
+#include "parallel.h"
+
+namespace {
+std::recursive_mutex fujiMutex;
+}
+
+@fujiStart@
+    const int lineStep = (libraw_internal_data.unpacker_data.fuji_total_lines + 15) & ~15;
+    const auto& crop = imgdata.params.cropbox;
+    const unsigned strip = libraw_internal_data.unpacker_data.fuji_block_width;
+    const unsigned left = imgdata.sizes.left_margin + crop[0];
+    const int first = ~crop[2] ? int(left / strip) : 0;
+    const int end = ~crop[2] ? std::min(count, int((left + crop[2] + strip - 1) / strip)) : count;
+    qview::parallelRaw(qview::laneCount(end - first), end - first, [&](int index, int) {
+        const int block = first + index;
+        fuji_decode_strip(common_info, block, raw_block_offsets[block], block_sizes[block],
+                          q_bases ? q_bases + block * lineStep : nullptr);
+    });
+}
+
+@code@

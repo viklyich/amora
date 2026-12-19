@@ -1,5 +1,5 @@
 #define Version GetStringFileInfo("output\stage\amora.exe", PRODUCT_VERSION)
-#dim Extensions[57] {"bmp", "gif", "ico", "jpeg", "jpg", "png", "tif", "tiff", "webp", "arw", "cr2", "cr3", "dng", "nef", "orf", "raf", "rw2", "heic", "heif", "hif", "avif", "jxl", "jxr", "wdp", "hdp", "dds", "jpe", "jfif", "jfi", "dib", "apng", "psd", "psb", "tga", "qoi", "pbm", "pgm", "ppm", "pnm", "pam", "pfm", "hdr", "3fr", "crw", "dcr", "erf", "fff", "iiq", "kdc", "mos", "mrw", "nrw", "pef", "rwl", "sr2", "srf", "srw"}
+#dim Extensions[59] {"bmp", "gif", "ico", "jpeg", "jpg", "png", "tif", "tiff", "webp", "arw", "cr2", "cr3", "dng", "nef", "orf", "raf", "rw2", "heic", "heif", "hif", "avif", "jxl", "jxr", "wdp", "hdp", "dds", "jpe", "jfif", "jfi", "dib", "apng", "psd", "psb", "tga", "qoi", "pbm", "pgm", "ppm", "pnm", "pam", "pfm", "phm", "hdr", "exr", "3fr", "crw", "dcr", "erf", "fff", "iiq", "kdc", "mos", "mrw", "nrw", "pef", "rwl", "sr2", "srf", "srw"}
 #define Component(Ext) (Ext == "3fr" ? "raw" : "") + Ext
 #define Codec(Store, Name, Package) "Filename: ""ms-windows-store://pdp/?ProductId=" + Store + """; Description: ""Get " + Name + " from the Microsoft Store""; Flags: shellexec postinstall unchecked skipifsilent nowait; Check: LacksPackage('" + Package + "')"
 #define I

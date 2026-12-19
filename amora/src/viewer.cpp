@@ -656,6 +656,8 @@ void rescale(HWND window, Viewer& viewer)
     discard(viewer.left, false);
     if (viewer.comparing())
         discard(*viewer.right, true);
+    if (viewer.decoding && viewer.request.region && !viewer.cancelled)
+        refine(window, viewer);
     InvalidateRect(window, nullptr, FALSE);
 }
 
@@ -702,13 +704,14 @@ void startDecode(HWND window, Viewer& viewer, Request request)
     viewer.request = request;
     viewer.cancelled = false;
     viewer.worker = std::thread([window, &viewer, request, path = pane.path, tone = pane.image.tone, range = pane.range,
-                                 gpu = !viewer.gpuFailed]() mutable {
+                                 raw = pane.image.raw, gpu = !viewer.gpuFailed]() mutable {
         viewer.ready.reset();
         viewer.failure.reset();
         try {
             if (!request.region)
                 range = gpu ? displayRange(request.monitor) : DisplayRange{};
             DecodeOptions options{request.bounds, &viewer.cancelled, request.region};
+            options.raw = std::move(raw);
             options.white = range.white / scRgbWhite;
             if (range.hdr)
                 options.headroom = [&range, monitor = request.monitor] {
@@ -733,12 +736,12 @@ void startDecode(HWND window, Viewer& viewer, Request request)
     viewer.decoding = true;
 }
 
-bool covers(const Region& area, Size pixels, const Region& needed, double scale)
+bool covers(const Region& area, Size pixels, const Region& needed, double scaleX, double scaleY)
 {
     return area.left <= needed.left && area.top <= needed.top &&
            area.left + area.size.width >= needed.left + needed.size.width &&
            area.top + area.size.height >= needed.top + needed.size.height &&
-           pixels.width + 1 >= area.size.width * scale && pixels.height + 1 >= area.size.height * scale;
+           pixels.width + 1 >= area.size.width * scaleX && pixels.height + 1 >= area.size.height * scaleY;
 }
 
 Region regionOf(const RECT& part, const RECT& bounds, Size whole)
@@ -774,12 +777,13 @@ std::optional<Request> requestFor(RECT client, Viewer& viewer, Size monitor, boo
     if ((std::cmp_greater(bounds.right - bounds.left, image.size.width) ||
          std::cmp_greater(bounds.bottom - bounds.top, image.size.height)) &&
         image.size != whole && IntersectRect(&visible, &client, &bounds)) {
-        const double scale = std::min(double(bounds.right - bounds.left) / whole.width, 1.0);
+        const double scaleX = std::min(double(bounds.right - bounds.left) / whole.width, 1.0);
+        const double scaleY = std::min(double(bounds.bottom - bounds.top) / whole.height, 1.0);
         const Region needed = regionOf(visible, bounds, whole);
         if (viewer.decoding && viewer.request.right == right && viewer.request.region &&
-            covers(*viewer.request.region, viewer.request.bounds, needed, scale))
+            covers(*viewer.request.region, viewer.request.bounds, needed, scaleX, scaleY))
             return viewer.request;
-        if (!covers(pane.detail.area, pane.detail.size, needed, scale)) {
+        if (!covers(pane.detail.area, pane.detail.size, needed, scaleX, scaleY)) {
             if (!comparing) {
                 InflateRect(&visible, int(limits.width / 8), int(limits.height / 8));
                 IntersectRect(&visible, &visible, &bounds);
@@ -1232,9 +1236,10 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         const auto request = viewer->request;
         viewer->worker.join();
         viewer->decoding = false;
-        if (request.right && (!viewer->right || viewer->cancelled)) {
+        if (viewer->cancelled || (request.right && !viewer->right)) {
             viewer->ready.reset();
-            refine(window, *viewer);
+            if (!viewer->settling)
+                refine(window, *viewer);
             return 0;
         }
         auto& pane = viewer->pane(request.right);
@@ -1267,14 +1272,14 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             refine(window, *viewer);
             return 0;
         }
-        if (!first && (!pane.image.revision || viewer->ready->revision != pane.image.revision ||
-                       viewer->ready->metadata.fileBytes != pane.image.metadata.fileBytes)) {
+        if (!first && (!pane.image.revision || viewer->ready->revision != pane.image.revision)) {
             pane.refinable = false;
             pane.outdated = false;
         } else if (request.region) {
-            if (viewer->ready->hdr == pane.image.hdr)
+            if (viewer->ready->hdr == pane.image.hdr) {
+                pane.image.raw = std::move(viewer->ready->raw);
                 pane.detail = std::move(*viewer->ready);
-            else
+            } else
                 pane.refinable = false;
         } else {
             pane.image = std::move(*viewer->ready);

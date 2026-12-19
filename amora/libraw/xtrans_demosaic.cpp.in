@@ -1,0 +1,133 @@
+#include "parallel.h"
+#include "xtrans_grid.h"
+#include <memory>
+#include <vector>
+
+@xtransStart@
+    constexpr int overlap = qview::xtransOverlap;
+    constexpr int step = LIBRAW_AHD_TILE - overlap;
+    const int firstLeft = 3 + (step - int(cropbox[0] % step)) % step;
+    const int firstTop = 3 + (step - int(cropbox[1] % step)) % step;
+    const int columns = (width - 19 - firstLeft + step - 1) / step;
+    const int lanes = qview::laneCount(columns);
+    constexpr int tile = LIBRAW_AHD_TILE;
+    using Direction = ushort[tile][tile][3];
+    struct Scratch {
+        short lab[3][tile][3];
+        float derivative[3][tile];
+        unsigned char votes[tile][tile];
+    };
+    const auto buffers = std::make_unique<Direction[]>(lanes * ndir);
+    const auto scratch = std::make_unique_for_overwrite<Scratch[]>(lanes * ndir);
+    const auto& transform = tls->ahd_data;
+    const auto toLab = [&](const ushort* input, short* output) {
+        const auto value = [&](const float* m) {
+            const float channel = 0.5f + m[0] * input[0] + m[1] * input[1] + m[2] * input[2];
+            return transform.cbrt[int(std::min(65535.0f, std::max(0.0f, channel)))];
+        };
+        const float x = value(transform.xyz_cam[0]);
+        const float y = value(transform.xyz_cam[1]);
+        const float z = value(transform.xyz_cam[2]);
+        output[0] = short(64 * (116 * y - 16));
+        output[1] = short(64 * 500 * (x - y));
+        output[2] = short(64 * 200 * (y - z));
+    };
+    using Pixel = std::array<ushort, 3>;
+    std::vector<Pixel> band(size_t(width) * (LIBRAW_AHD_TILE + overlap));
+    int first = firstTop + MIN(firstTop, 8);
+    for (int top = firstTop; top < height - 19; top += step) {
+        qview::parallelRaw(lanes, columns, [&](int index, int lane) {
+            RUN_CALLBACK(LIBRAW_PROGRESS_INTERPOLATE, top, height);
+            const int left = firstLeft + index * step;
+            auto* buffer = buffers.get() + lane * ndir;
+            auto* rgb = buffer;
+            ushort (*rix)[3];
+@xtransTile@
+            rgb = buffer;
+            mrow -= top;
+            mcol -= left;
+            auto* work = scratch.get() + lane * ndir;
+            for (int d = 0; d < ndir; ++d)
+                memset(work[d].votes, 0, sizeof work[d].votes);
+            for (int y = 2; y < mrow - 2; ++y) {
+                RUN_CALLBACK(LIBRAW_PROGRESS_INTERPOLATE, top + y, height);
+                for (int d = 0; d < ndir; ++d) {
+                    auto& lab = work[d].lab;
+                    for (int x = 2; x < mcol - 2; ++x)
+                        toLab(rgb[d][y][x], lab[y % 3][x]);
+                    if (y < 4)
+                        continue;
+                    const int dy = (dir[d & 3] + 1) / tile;
+                    const int dx = dir[d & 3] - dy * tile;
+                    const auto& center = lab[(y - 1) % 3];
+                    const auto& before = lab[(y - 1 - dy) % 3];
+                    const auto& after = lab[(y - 1 + dy) % 3];
+                    auto& out = work[d].derivative[(y - 1) % 3];
+                    for (int x = 3; x < mcol - 3; ++x) {
+                        const auto delta = [&](int channel) {
+                            return 2 * center[x][channel] - before[x - dx][channel] - after[x + dx][channel];
+                        };
+                        const int g = delta(0);
+                        const int a = delta(1) + g * 500 / 232;
+                        const int b = delta(2) - g * 500 / 580;
+                        out[x] = float(double(g) * g + double(a) * a + double(b) * b);
+                    }
+                }
+                if (y < 6)
+                    continue;
+                const int row = y - 2;
+                float limits[tile];
+                std::copy_n(work[0].derivative[row % 3] + 4, mcol - 8, limits + 4);
+                for (int d = 1; d < ndir; ++d)
+                    for (int x = 4; x < mcol - 4; ++x)
+                        limits[x] = std::min(limits[x], work[d].derivative[row % 3][x]);
+                for (int d = 0; d < ndir; ++d)
+                    for (int x = 4; x < mcol - 4; ++x) {
+                        const float limit = limits[x] * 8;
+                        int votes = 0;
+                        for (int j = 0; j < 3; ++j)
+                            for (int k = x - 1; k <= x + 1; ++k)
+                                votes += work[d].derivative[j][k] <= limit;
+                        work[d].votes[row][x] = static_cast<unsigned char>(votes);
+                    }
+            }
+@xtransLimits@
+            for (int row = MIN(top, 8); row < mrow - 8; ++row) {
+                unsigned char sums[8][LIBRAW_AHD_TILE];
+                for (int d = 0; d < ndir; ++d) {
+                    unsigned char vertical[LIBRAW_AHD_TILE];
+                    const auto& votes = work[d].votes;
+                    for (int x = 0; x < tile; ++x)
+                        vertical[x] = votes[row - 2][x] + votes[row - 1][x] + votes[row][x] +
+                                      votes[row + 1][x] + votes[row + 2][x];
+                    for (int x = 2; x < mcol - 8; ++x)
+                        sums[d][x] = vertical[x - 2] + vertical[x - 1] + vertical[x] + vertical[x + 1] + vertical[x + 2];
+                }
+                for (int col = MIN(left, 8); col < mcol - 8; ++col) {
+                    int best = 0;
+                    for (int d = 0; d < ndir; ++d)
+                        best = std::max(best, int(sums[d][col]));
+                    const int limit = best - (best >> 3);
+                    int sum[3]{}, count = 0;
+                    for (int d = 0; d < ndir; ++d) {
+                        const int score = sums[d][col];
+                        const bool use = score >= limit && (ndir == 4 || score >= sums[d ^ 4][col]);
+                        FORC3 sum[c] += use ? rgb[d][row][col][c] : 0;
+                        count += use;
+                    }
+                    FORC3 band[(row + top - first) * width + col + left][c] = sum[c] / count;
+                }
+            }
+        });
+        const bool last = height - top < LIBRAW_AHD_TILE + 4;
+        const int end = last ? height - 6 : top + step - overlap / 2;
+        for (int y = first; y < end; ++y)
+            for (int x = firstLeft + MIN(firstLeft, 8); x < width - 6; ++x)
+                std::copy_n(band[(y - first) * width + x].data(), 3, image[y * width + x]);
+        if (!last)
+            std::copy_n(band.data() + (end - first) * width, overlap * width, band.data());
+        first = end;
+    }
+    border_interpolate(8);
+}
+#undef fcol

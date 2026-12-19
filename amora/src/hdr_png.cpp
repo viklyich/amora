@@ -27,27 +27,12 @@ unsigned crc(std::span<const BYTE> bytes)
     return ~value;
 }
 
-void readAt(HANDLE file, std::uint64_t offset, std::span<BYTE> bytes)
-{
-    LARGE_INTEGER position{};
-    position.QuadPart = static_cast<LONGLONG>(offset);
-    DWORD read{};
-    if (!SetFilePointerEx(file, position, nullptr, FILE_BEGIN) ||
-        !ReadFile(file, bytes.data(), DWORD(bytes.size()), &read, nullptr) || read != bytes.size())
-        throw Failure(Error::unreadable);
-}
-
 using Channels = std::array<float, 3>;
 using Pixel = std::array<std::uint16_t, 4>;
 
 std::vector<float> transferTable(const PngColor& color)
 {
-    constexpr float pqMaximum = 10'000.0f / 80;
-    constexpr float pqM1 = 2610.0f / 16384;
-    constexpr float pqM2 = 2523.0f / 32;
-    constexpr float pqC1 = 3424.0f / 4096;
-    constexpr float pqC2 = 2413.0f / 128;
-    constexpr float pqC3 = 2392.0f / 128;
+    constexpr float pqMaximum = pqMaximumNits / scRgbWhite;
     constexpr float hlgA = 0.17883277f;
     constexpr float hlgB = 0.28466892f;
     constexpr float hlgC = 0.55991073f;
@@ -86,7 +71,7 @@ class PngLightSource final : public IWICBitmapSource {
         float scale = alpha;
         if (color_.transfer == 18) {
             const float luminance = std::max(0.0f, 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2]);
-            scale *= (1000.0f / 80) * std::pow(luminance, 0.2f);
+            scale *= (1000.0f / scRgbWhite) * std::pow(luminance, 0.2f);
         }
         return {halfFloat(rgb[0] * scale), halfFloat(rgb[1] * scale), halfFloat(rgb[2] * scale), halfFloat(alpha)};
     }

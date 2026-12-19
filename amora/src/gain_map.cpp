@@ -12,17 +12,6 @@ namespace {
 using Bytes = std::span<const std::uint8_t>;
 using Channels = std::array<float, 3>;
 
-struct GainMap {
-    Image image;
-    Channels low{0, 0, 0};
-    Channels high{1, 1, 1};
-    Channels gamma{1, 1, 1};
-    Channels baseOffset{1.0f / 64, 1.0f / 64, 1.0f / 64};
-    Channels hdrOffset{1.0f / 64, 1.0f / 64, 1.0f / 64};
-    float capacityLow{};
-    float capacityHigh{1};
-};
-
 template<class Visit>
 void forEachSegment(Bytes jpeg, Visit visit)
 {
@@ -54,6 +43,9 @@ Slice secondImage(Bytes file)
             return;
         const Bytes index = segment.subspan(4);
         const bool little = index[0] == 'I';
+        if ((little && !characters(index).starts_with(std::string_view("II*\0", 4))) ||
+            (!little && !characters(index).starts_with(std::string_view("MM\0*", 4))))
+            return;
         const auto number = [&](std::size_t offset, unsigned bytes) {
             std::uint32_t value{};
             for (unsigned i = 0; i < bytes && offset + i < index.size(); ++i)
@@ -61,24 +53,19 @@ Slice secondImage(Bytes file)
             return value;
         };
         const std::size_t directory = number(4, 4);
+        if (directory > index.size() - 2)
+            return;
         const unsigned count = number(directory, 2);
+        if (count > (index.size() - directory - 2) / 12)
+            return;
         for (std::size_t entry = directory + 2; entry < directory + 2 + std::size_t{count} * 12; entry += 12) {
             if (number(entry, 2) != 0xb002 || number(entry + 4, 4) < 32)
                 continue;
             const std::size_t second = std::size_t{number(entry + 8, 4)} + 16;
+            if (second + 16 > index.size())
+                return;
             found = {start + 4 + number(second + 8, 4), number(second + 4, 4)};
         }
-    });
-    return found;
-}
-
-std::string_view description(Bytes jpeg)
-{
-    std::string_view found;
-    forEachSegment(jpeg, [&found](unsigned marker, std::size_t, Bytes segment) {
-        const auto text = characters(segment);
-        if (marker == 0xe1 && text.starts_with("http://ns.adobe.com/xap/1.0/"))
-            found = text;
     });
     return found;
 }
@@ -107,67 +94,90 @@ void readChannels(std::string_view text, std::string_view name, Channels& values
         values[1] = values[2] = values[0];
 }
 
-std::optional<GainMap> readGainMap(const std::wstring& path, unsigned orientation, const DecodeOptions& options)
+std::optional<Gain> xmpGain(std::string_view text)
 {
-    constexpr std::uint64_t headerBytes = 256ull * 1024;
-    const auto [offset, size] = secondImage(readFile(path, headerBytes));
-    if (!size)
-        return {};
-    const auto file = readFile(path);
-    if (offset >= file.size() || size > file.size() - offset)
-        return {};
-    const Bytes jpeg = Bytes(file).subspan(offset, size);
-    const auto text = description(jpeg);
     if (text.find("hdrgm:GainMapMax") == std::string_view::npos ||
         text.find("hdrgm:BaseRenditionIsHDR=\"True\"") != std::string_view::npos)
         return {};
-    GainMap map;
-    readChannels(text, "hdrgm:GainMapMin", map.low);
-    readChannels(text, "hdrgm:GainMapMax", map.high);
-    readChannels(text, "hdrgm:Gamma", map.gamma);
-    readChannels(text, "hdrgm:OffsetSDR", map.baseOffset);
-    readChannels(text, "hdrgm:OffsetHDR", map.hdrOffset);
-    Channels capacity{map.high};
+    Channels low{}, high{1, 1, 1}, gamma{1, 1, 1};
+    Channels base{1.0f / 64, 1.0f / 64, 1.0f / 64}, alternate = base;
+    readChannels(text, "hdrgm:GainMapMin", low);
+    readChannels(text, "hdrgm:GainMapMax", high);
+    readChannels(text, "hdrgm:Gamma", gamma);
+    readChannels(text, "hdrgm:OffsetSDR", base);
+    readChannels(text, "hdrgm:OffsetHDR", alternate);
+    Channels capacity{high};
     readChannels(text, "hdrgm:HDRCapacityMax", capacity);
-    map.capacityHigh = capacity[0];
+    Gain gain;
+    gain.capacityHigh = capacity[0];
     capacity = {};
     readChannels(text, "hdrgm:HDRCapacityMin", capacity);
-    map.capacityLow = capacity[0];
-    map.image = decodeJpeg(jpeg, options);
+    gain.capacityLow = capacity[0];
+    gain.components = 3;
+    for (unsigned c = 0; c < 3; ++c)
+        gain.channels[c] = {low[c], high[c], gamma[c], base[c], alternate[c]};
+    return gain;
+}
+
+}
+
+std::optional<JpegGain> jpegGain(HANDLE file, std::uint64_t bytes, unsigned orientation, Metadata& metadata,
+                                 const DecodeOptions& options)
+try {
+    constexpr std::size_t headerBytes = 256ull * 1024;
+    std::vector<BYTE> data(std::min<std::size_t>(bytes, headerBytes));
+    readAt(file, 0, data);
+    const auto [offset, size] = secondImage(data);
+    if (size < 4 || offset >= bytes || size > bytes - offset)
+        return {};
+    checkCancel(options);
+    data.resize(options.metadataOnly ? std::min(size, headerBytes) : size);
+    readAt(file, offset, data);
+    if (data[0] != 0xff || data[1] != 0xd8)
+        return {};
+    std::string_view text;
+    std::optional<Gain> iso;
+    forEachSegment(data, [&](unsigned marker, std::size_t, Bytes segment) {
+        constexpr char prefix[] = "urn:iso:std:iso:ts:21496:-1";
+        if (marker == 0xe2 && characters(segment).starts_with(std::string_view(prefix, sizeof(prefix))))
+            iso = adaptiveGain(segment.subspan(sizeof(prefix)));
+        if (marker == 0xe1 && characters(segment).starts_with("http://ns.adobe.com/xap/1.0/"))
+            text = characters(segment);
+    });
+    const auto gain = iso ? iso : xmpGain(text);
+    if (!gain || gain->capacityHigh <= gain->capacityLow)
+        return {};
+    metadata.dynamicRange = iso ? L"ISO 21496-1 JPEG gain map" : L"JPEG gain map";
+    if (options.metadataOnly)
+        return {};
+    const float weight = gainWeight(gain->capacityLow, gain->capacityHigh, options);
+    if (weight <= 0)
+        return {};
+    JpegGain map{*gain, decodeJpeg(data, options), weight};
     applyOrientation(map.image, orientation, options);
     return map;
+} catch (const Failure& failure) {
+    checkCancel(options);
+    if (failure.code != Error::corrupt && failure.code != Error::unsupported)
+        throw;
+    return {};
 }
 
-}
-
-void applyGainMap(const std::wstring& path, unsigned orientation, Image& image, const DecodeOptions& options)
+void applyGainMap(const JpegGain& map, unsigned primaries, Image& image, const DecodeOptions& options)
 {
-    std::optional<GainMap> map;
-    try {
-        map = readGainMap(path, orientation, options);
-    } catch (const Failure&) {
-        checkCancel(options);
-        return;
-    }
-    if (!map || map->capacityHigh <= map->capacityLow)
-        return;
-    const float weight = std::clamp(
-        (std::log2(options.headroom()) - map->capacityLow) / (map->capacityHigh - map->capacityLow), 0.0f, 1.0f);
-    if (weight <= 0)
-        return;
-
     constexpr std::size_t steps = 1024;
     std::array<std::array<float, steps>, 3> boost{};
     std::array<float, 256> light{};
     for (unsigned i = 0; i < light.size(); ++i)
         light[i] = linearSrgb(float(i) / 255);
-    for (unsigned c = 0; c < 3; ++c)
+    for (unsigned c = 0; c < map.gain.components; ++c)
         for (std::size_t i = 0; i < steps; ++i) {
-            const float position = std::pow(float(i) / float(steps - 1), map->gamma[c] > 0 ? 1 / map->gamma[c] : 1.0f);
-            boost[c][i] = std::exp2(weight * std::lerp(map->low[c], map->high[c], position));
+            const auto& curve = map.gain.channels[c];
+            const float position = std::pow(float(i) / float(steps - 1), curve.gamma > 0 ? 1 / curve.gamma : 1.0f);
+            boost[c][i] = std::exp2(map.weight * std::lerp(curve.low, curve.high, position));
         }
 
-    const auto& gain = map->image;
+    const auto& gain = map.image;
     const Size whole = image.metadata.oriented;
     const auto [width, height] = image.size;
     const auto position = [](unsigned pixel, unsigned start, unsigned extent, unsigned pixels, unsigned from,
@@ -187,19 +197,25 @@ void applyGainMap(const std::wstring& path, unsigned orientation, Image& image, 
             const auto left = unsigned(gx);
             const unsigned right = std::min(left + 1, gain.size.width - 1);
             const auto* base = image.pixels.data() + (std::size_t(y) * width + x) * 4;
-            std::array<std::uint16_t, 4> pixel{0, 0, 0, halfFloat(1)};
+            Channels values{};
             for (unsigned c = 0; c < 3; ++c) {
+                const unsigned channel = map.gain.components == 1 ? 0 : c;
+                const auto& curve = map.gain.channels[channel];
                 const auto sample = [&](unsigned sx, unsigned sy) {
-                    return float(gain.pixels[(std::size_t(sy) * gain.size.width + sx) * 4 + 2 - c]);
+                    return float(gain.pixels[(std::size_t(sy) * gain.size.width + sx) * 4 + 2 - channel]);
                 };
                 const float level = std::lerp(std::lerp(sample(left, top), sample(right, top), gx - float(left)),
                                               std::lerp(sample(left, bottom), sample(right, bottom), gx - float(left)),
                                               gy - float(top));
-                const float value = (light[base[2 - c]] + map->baseOffset[c]) *
-                                        boost[c][std::size_t(std::lround(level * float(steps - 1) / 255))] -
-                                    map->hdrOffset[c];
-                peak = std::max(peak, value);
-                pixel[c] = halfFloat(value * options.white);
+                values[c] = (light[base[2 - c]] + curve.base) *
+                                boost[channel][std::size_t(std::lround(level * float(steps - 1) / 255))] -
+                            curve.alternate;
+            }
+            const auto rgb = toScRgb(values, primaries);
+            std::array<std::uint16_t, 4> pixel{0, 0, 0, halfFloat(1)};
+            for (unsigned c = 0; c < 3; ++c) {
+                peak = std::max(peak, rgb[c]);
+                pixel[c] = halfFloat(rgb[c] * options.white);
             }
             std::copy_n(reinterpret_cast<const std::uint8_t*>(pixel.data()), sizeof(pixel),
                         output.data() + (std::size_t(y) * width + x) * 8);
@@ -208,7 +224,6 @@ void applyGainMap(const std::wstring& path, unsigned orientation, Image& image, 
     image.pixels = std::move(output);
     image.tone = {1, std::max(1.0f, peak)};
     image.hdr = true;
-    image.metadata.dynamicRange = L"JPEG gain map";
     image.metadata.format += L", HDR";
 }
 

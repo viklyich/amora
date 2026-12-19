@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <cwchar>
 #include <span>
 #include <webp/encode.h>
@@ -183,15 +184,43 @@ void addJpegExif(Bytes& file, const Bytes& exif)
     file.insert(file.begin() + 2, segment.begin(), segment.end());
 }
 
-void addPngExif(Bytes& file, const Bytes& exif)
+void addPngChunk(Bytes& chunks, std::string_view name, const Bytes& data)
 {
-    constexpr std::ptrdiff_t afterHeader = 33;
-    Bytes chunk;
-    appendBig(chunk, exif.size(), 4);
-    appendText(chunk, "eXIf");
-    chunk.insert(chunk.end(), exif.begin(), exif.end());
-    appendBig(chunk, checksum(std::span(chunk).subspan(4)), 4);
-    file.insert(file.begin() + afterHeader, chunk.begin(), chunk.end());
+    appendBig(chunks, data.size(), 4);
+    const auto start = chunks.size();
+    appendText(chunks, name);
+    chunks.insert(chunks.end(), data.begin(), data.end());
+    appendBig(chunks, checksum(std::span(chunks).subspan(start)), 4);
+}
+
+void setPngMetadata(Bytes& file, const Bytes& exif, bool hdr)
+{
+    constexpr std::size_t afterHeader = 33;
+    auto end = afterHeader;
+    Bytes chunks;
+    if (hdr) {
+        addPngChunk(chunks, "cICP", {9, 16, 0, 1});
+        for (;;) {
+            if (end + 12 > file.size())
+                throw Failure(Error::writeFailed);
+            const auto* chunk = file.data() + end;
+            if (std::memcmp(chunk + 4, "IDAT", 4) == 0)
+                break;
+            if (!(chunk[4] & 0x20))
+                throw Failure(Error::writeFailed);
+            const auto length =
+                std::size_t(chunk[0]) << 24 | unsigned(chunk[1]) << 16 | unsigned(chunk[2]) << 8 | chunk[3];
+            end += 12 + length;
+        }
+    }
+    if (!exif.empty())
+        addPngChunk(chunks, "eXIf", exif);
+    const auto next = afterHeader + chunks.size();
+    if (next < end)
+        file.erase(file.begin() + std::ptrdiff_t(next), file.begin() + std::ptrdiff_t(end));
+    else if (next > end)
+        file.insert(file.begin() + std::ptrdiff_t(end), next - end, 0);
+    std::ranges::copy(chunks, file.begin() + afterHeader);
 }
 
 void addWebpExif(Bytes& file, const Bytes& exif, const Image& image)
@@ -273,6 +302,30 @@ Bytes encodeWebp(const Image& image, float quality)
     return output;
 }
 
+std::uint16_t pqCode(double linear)
+{
+    const double light = std::clamp(linear * referenceWhiteNits / pqMaximumNits, 0.0, 1.0);
+    const double power = std::pow(light, pqM1);
+    const double code = std::pow((pqC1 + pqC2 * power) / (1 + pqC3 * power), pqM2);
+    return std::uint16_t(std::lround(code * 65535));
+}
+
+void writeHdrPixel(const BYTE* source, BYTE* destination, unsigned bytes)
+{
+    std::array<std::uint16_t, 4> pixel{};
+    std::memcpy(pixel.data(), source, sizeof(pixel));
+    const double alpha = std::clamp(fullFloat(pixel[3]), 0.0f, 1.0f);
+    const double scale = alpha > 0 ? 1 / alpha : 0;
+    const double r = fullFloat(pixel[0]) * scale;
+    const double g = fullFloat(pixel[1]) * scale;
+    const double b = fullFloat(pixel[2]) * scale;
+    pixel[0] = pqCode(0.627404 * r + 0.329283 * g + 0.043313 * b);
+    pixel[1] = pqCode(0.069097 * r + 0.919540 * g + 0.011363 * b);
+    pixel[2] = pqCode(0.016391 * r + 0.088013 * g + 0.895596 * b);
+    pixel[3] = std::uint16_t(std::lround(alpha * 65535));
+    std::memcpy(destination, pixel.data(), bytes);
+}
+
 Bytes encodeRaster(const Image& image, bool jpeg, float quality)
 {
     const auto [width, height] = image.size;
@@ -304,19 +357,24 @@ Bytes encodeRaster(const Image& image, bool jpeg, float quality)
     check(frame->Initialize(properties.get()), Error::writeFailed);
     check(frame->SetSize(width, height), Error::writeFailed);
     const bool solid = jpeg || image.opaque;
-    const auto expected = solid ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
+    const auto expected = image.hdr ? (solid ? GUID_WICPixelFormat48bppRGB : GUID_WICPixelFormat64bppRGBA)
+                                    : (solid ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA);
     auto format = expected;
     check(frame->SetPixelFormat(&format), Error::writeFailed);
     if (format != expected)
         throw Failure(Error::writeFailed);
 
     constexpr unsigned batch = 32;
-    const unsigned stride = width * (solid ? 3 : 4);
+    const unsigned bytes = (solid ? 3u : 4u) * (image.hdr ? 2u : 1u);
+    const unsigned stride = width * bytes;
     Bytes scanlines(std::size_t(stride) * std::min(batch, height));
     for (unsigned y = 0; y < height; y += batch) {
         const unsigned rows = std::min(batch, height - y);
-        const auto* pixels = image.pixels.data() + std::size_t(y) * width * 4;
-        if (solid) {
+        const auto* pixels = image.pixels.data() + std::size_t(y) * width * (image.hdr ? 8 : 4);
+        if (image.hdr) {
+            for (std::size_t i = 0; i < std::size_t(rows) * width; ++i)
+                writeHdrPixel(pixels + i * 8, scanlines.data() + i * bytes, bytes);
+        } else if (solid) {
             for (std::size_t i = 0; i < std::size_t(rows) * width; ++i) {
                 const unsigned alpha = pixels[i * 4 + 3];
                 for (unsigned c = 0; c < 3; ++c)
@@ -348,27 +406,26 @@ void encode(const Image& image, const std::wstring& output, float quality)
     const auto suffix = extension(output);
     const bool jpeg = suffix == L".jpg" || suffix == L".jpeg";
     const bool webp = suffix == L".webp";
-    if (!jpeg && !webp && suffix != L".png")
+    if (suffix != L".png" && (image.hdr || (!jpeg && !webp)))
         throw Failure(Error::outputFormat);
 
     const auto native = ioPath(output);
     if (GetFileAttributesW(native.c_str()) != INVALID_FILE_ATTRIBUTES)
         throw Failure(Error::outputExists);
-    if (image.pixels.size() != bufferBytes(image.size))
+    if (image.pixels.size() != bufferBytes(image.size, image.hdr ? 8 : 4))
         throw Failure(Error::corrupt);
 
     const Apartment apartment(COINIT_MULTITHREADED);
     if (!apartment.available())
         throw Failure(Error::system);
     Bytes file = webp ? encodeWebp(image, quality) : encodeRaster(image, jpeg, quality);
-    if (const auto exif = exifBlock(image.metadata); !exif.empty()) {
-        if (webp)
-            addWebpExif(file, exif, image);
-        else if (jpeg)
-            addJpegExif(file, exif);
-        else
-            addPngExif(file, exif);
-    }
+    const auto exif = exifBlock(image.metadata);
+    if (!jpeg && !webp)
+        setPngMetadata(file, exif, image.hdr);
+    else if (!exif.empty() && webp)
+        addWebpExif(file, exif, image);
+    else if (!exif.empty())
+        addJpegExif(file, exif);
     TemporaryOutput(native, file).publish(native);
 }
 

@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstring>
+#include <set>
 #include <span>
 
 #define ZLIB_CONST
@@ -50,6 +52,10 @@ public:
 
     void seek(std::uint64_t offset)
     {
+        if (offset >= loaded_ - filled_ && offset <= loaded_ && filled_) {
+            at_ = filled_ - std::size_t(loaded_ - offset);
+            return;
+        }
         LARGE_INTEGER target{};
         target.QuadPart = LONGLONG(offset);
         if (offset > size_)
@@ -90,6 +96,12 @@ public:
     {
         const unsigned low = byte();
         return low | unsigned(byte()) << 8;
+    }
+
+    unsigned little32()
+    {
+        const auto low = little16();
+        return low | little16() << 16;
     }
 
     unsigned big16()
@@ -142,6 +154,7 @@ struct Picture {
     Size size;
     ComPtr<IWICBitmap> bitmap;
     std::vector<std::uint8_t> profile;
+    unsigned bitDepth{};
 };
 
 struct Context {
@@ -291,7 +304,7 @@ class NetpbmHeader {
 public:
     explicit NetpbmHeader(Reader& input) : input_(input) {}
 
-    std::string word()
+    std::string word(bool endLine = false)
     {
         std::string text;
         for (;;) {
@@ -299,8 +312,11 @@ public:
             if (c == '#' && text.empty()) {
                 while (input_.byte() != '\n') {}
             } else if (c == ' ' || (c >= '\t' && c <= '\r')) {
-                if (!text.empty())
+                if (!text.empty()) {
+                    if (endLine && c == '\r' && input_.byte() != '\n')
+                        throw Failure(Error::corrupt);
                     return text;
+                }
             } else if (text.size() < 32) {
                 text += c;
             } else {
@@ -321,33 +337,53 @@ public:
     }
 };
 
-Picture readFloatMap(const Context& context, bool color)
+Picture readFloatMap(const Context& context, char kind)
 {
     auto& input = context.input;
     NetpbmHeader header(input);
     const unsigned width = header.number();
     const Size size{width, header.number()};
-    const bool little = header.word().starts_with('-');
+    const auto scale = header.word(true);
+    float value{};
+    const auto* end = scale.data() + scale.size();
+    const bool little = scale.front() == '-';
+    const auto parsed = std::from_chars(scale.data() + (little || scale.front() == '+'), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(value) || value <= 0)
+        throw Failure(Error::corrupt);
+    const bool half = kind == 'H' || kind == 'h';
+    const unsigned samples = kind == 'F' || kind == 'H' ? 3 : 1;
+    const unsigned bytes = half ? 2 : 4;
+    checkDimensions(size, maxBufferBytes / 8);
+    const auto stride = std::size_t(size.width) * samples * bytes;
+    if (stride * size.height > input.remaining())
+        throw Failure(Error::corrupt);
     Canvas canvas(context.factory, size, 8, GUID_WICPixelFormat64bppRGBAHalf);
-    const unsigned samples = color ? 3 : 1;
-    std::vector<std::uint8_t> line(std::size_t(size.width) * samples * 4);
+    std::vector<std::uint8_t> line(stride);
     for (unsigned y = size.height; y-- > 0;) {
         checkCancel(context.options);
         input.read(line);
         auto* out = canvas.row(y);
         for (unsigned x = 0; x < size.width; ++x, out += 8) {
             std::array<std::uint16_t, 4> pixel{0, 0, 0, halfFloat(1)};
-            for (unsigned c = 0; c < 3; ++c) {
-                std::array<std::uint8_t, 4> bytes{};
-                std::memcpy(bytes.data(), line.data() + (std::size_t(x) * samples + (color ? c : 0)) * 4, 4);
-                if (!little)
-                    std::ranges::reverse(bytes);
-                pixel[c] = halfFloat(std::bit_cast<float>(bytes));
+            for (unsigned c = 0; c < samples; ++c) {
+                const auto* sample = line.data() + (std::size_t(x) * samples + c) * bytes;
+                if (half) {
+                    const auto bits = std::uint16_t(unsigned(sample[little ? 1 : 0]) << 8 | sample[little ? 0 : 1]);
+                    pixel[c] = (bits & 0x7c00) == 0x7c00 ? halfFloat(fullFloat(bits)) : bits;
+                } else {
+                    std::array<std::uint8_t, 4> data{};
+                    std::memcpy(data.data(), sample, data.size());
+                    if (!little)
+                        std::ranges::reverse(data);
+                    pixel[c] = halfFloat(std::bit_cast<float>(data));
+                }
             }
+            if (samples == 1)
+                pixel[1] = pixel[2] = pixel[0];
             std::memcpy(out, pixel.data(), sizeof(pixel));
         }
     }
-    return {L"PFM", size, canvas.finish(), {}};
+    return {half ? L"PHM" : L"PFM", size, canvas.finish(), {}, bytes * 8};
 }
 
 Picture readNetpbm(const Context& context)
@@ -355,8 +391,8 @@ Picture readNetpbm(const Context& context)
     auto& input = context.input;
     NetpbmHeader header(input);
     const char kind = header.word()[1];
-    if (kind == 'F' || kind == 'f')
-        return readFloatMap(context, kind == 'F');
+    if (kind < '1' || kind > '7')
+        return readFloatMap(context, kind);
     Size size;
     unsigned channels = kind == '3' || kind == '6' ? 3 : 1;
     unsigned maximum = 1;
@@ -724,6 +760,270 @@ Picture readPsd(const Context& context)
     return picture;
 }
 
+struct ExrHeader {
+    Size size;
+    int top{};
+    unsigned compression{};
+    unsigned primaries{1};
+    unsigned pixelBytes{};
+    unsigned depth{};
+    bool decreasing{};
+    struct Channel {
+        unsigned index;
+        unsigned bytes;
+    };
+    std::vector<Channel> channels;
+};
+
+ExrHeader exrHeader(Reader& input, const DecodeOptions& options)
+{
+    input.seek(4);
+    const unsigned version = input.little32();
+    if ((version & ~0x400u) != 2)
+        throw Failure(Error::unsupported);
+    const auto name = [&] {
+        std::string value;
+        while (const auto c = input.byte()) {
+            if (value.size() >= (version & 0x400 ? 255u : 31u))
+                throw Failure(Error::corrupt);
+            value += char(c);
+        }
+        return value;
+    };
+    ExrHeader header;
+    std::set<std::string> attributes;
+    for (;;) {
+        checkCancel(options);
+        const auto key = name();
+        if (key.empty())
+            break;
+        if (!attributes.insert(key).second)
+            throw Failure(Error::corrupt);
+        const auto type = name();
+        const unsigned length = input.little32();
+        const auto end = input.position() + length;
+        if (type.empty() || length > input.remaining())
+            throw Failure(Error::corrupt);
+        if (end > maxProfileBytes || attributes.size() > 4096)
+            throw Failure(Error::tooLarge);
+        const auto require = [&](std::string_view expected, unsigned bytes) {
+            if (type != expected || bytes != length)
+                throw Failure(Error::corrupt);
+        };
+        if (key == "channels") {
+            if (type != "chlist" || !length)
+                throw Failure(Error::corrupt);
+            std::string previous;
+            unsigned mask{};
+            for (;;) {
+                const auto channel = name();
+                if (channel.empty())
+                    break;
+                if (channel <= previous || input.position() + 16 > end)
+                    throw Failure(Error::corrupt);
+                previous = channel;
+                const auto index = std::string_view("RGBA").find(channel);
+                const unsigned kind = input.little32();
+                input.skip(4);
+                if (channel.size() != 1 || index == std::string_view::npos || (kind != 1 && kind != 2) ||
+                    input.little32() != 1 || input.little32() != 1)
+                    throw Failure(Error::unsupported);
+                mask |= 1u << index;
+                header.channels.push_back({unsigned(index), kind * 2});
+                header.pixelBytes += kind * 2;
+                header.depth = std::max(header.depth, kind * 16);
+            }
+            if ((mask & 7) != 7)
+                throw Failure(Error::unsupported);
+        } else if (key == "compression") {
+            require("compression", 1);
+            header.compression = input.byte();
+            if (header.compression != 0 && header.compression != 2 && header.compression != 3)
+                throw Failure(Error::unsupported);
+        } else if (key == "dataWindow" || key == "displayWindow") {
+            require("box2i", 16);
+            const auto coordinate = [&] { return std::bit_cast<std::int32_t>(input.little32()); };
+            const int left = coordinate(), top = coordinate();
+            const auto width = std::int64_t(coordinate()) - left + 1;
+            const auto height = std::int64_t(coordinate()) - top + 1;
+            if (width <= 0 || height <= 0)
+                throw Failure(Error::corrupt);
+            if (!std::in_range<unsigned>(width) || !std::in_range<unsigned>(height))
+                throw Failure(Error::tooLarge);
+            if (key == "dataWindow") {
+                header.size = {unsigned(width), unsigned(height)};
+                checkDimensions(header.size, maxRasterPixels);
+                header.top = top;
+            }
+        } else if (key == "lineOrder") {
+            require("lineOrder", 1);
+            const unsigned order = input.byte();
+            if (order > 1)
+                throw Failure(Error::unsupported);
+            header.decreasing = order == 1;
+        } else if (key == "chromaticities") {
+            require("chromaticities", 32);
+            std::array<float, 8> xy{};
+            for (auto& value : xy)
+                value = std::bit_cast<float>(input.little32());
+            const auto matches = [&](const std::array<float, 8>& expected) {
+                return std::ranges::equal(xy, expected, [](float a, float b) { return std::abs(a - b) < 0.0005f; });
+            };
+            if (matches({0.708f, 0.292f, 0.170f, 0.797f, 0.131f, 0.046f, 0.3127f, 0.329f}))
+                header.primaries = 9;
+            else if (matches({0.68f, 0.32f, 0.265f, 0.69f, 0.15f, 0.06f, 0.3127f, 0.329f}))
+                header.primaries = 12;
+            else if (!matches({0.64f, 0.33f, 0.30f, 0.60f, 0.15f, 0.06f, 0.3127f, 0.329f}))
+                throw Failure(Error::unsupported);
+        } else {
+            if (key == "pixelAspectRatio" || key == "screenWindowWidth")
+                require("float", 4);
+            if (key == "screenWindowCenter")
+                require("v2f", 8);
+            input.seek(end);
+        }
+        if (input.position() != end)
+            throw Failure(Error::corrupt);
+    }
+    for (const auto* key : {"channels", "compression", "dataWindow", "displayWindow", "lineOrder", "pixelAspectRatio",
+                            "screenWindowWidth", "screenWindowCenter"})
+        if (!attributes.contains(key))
+            throw Failure(Error::corrupt);
+    return header;
+}
+
+void unpackExr(Reader& input, unsigned packed, std::span<BYTE> output, std::vector<BYTE>& work)
+{
+    if (packed == output.size()) {
+        input.read(output);
+        return;
+    }
+    work.resize(output.size());
+    input.read(std::span(work).first(packed));
+    uLong source = packed;
+    auto size = uLongf(output.size());
+    const int status = uncompress2(output.data(), &size, work.data(), &source);
+    if (status == Z_MEM_ERROR)
+        throw Failure(Error::tooLarge);
+    if (status != Z_OK || size != output.size() || source != packed)
+        throw Failure(Error::corrupt);
+    work[0] = output[0];
+    for (std::size_t i = 1; i < size; ++i)
+        work[i] = BYTE(work[i - 1] + output[i] - 128);
+    for (std::size_t i = 0; i < size / 2; ++i) {
+        output[i * 2] = work[i];
+        output[i * 2 + 1] = work[i + size / 2];
+    }
+}
+
+Image readExr(const Context& context)
+{
+    auto& input = context.input;
+    const auto& options = context.options;
+    const auto header = exrHeader(input, options);
+    Image image;
+    image.metadata.format = L"OpenEXR";
+    image.metadata.colorSpace = header.primaries == 9    ? L"Linear BT.2020"
+                                : header.primaries == 12 ? L"Linear Display P3"
+                                                         : L"Linear BT.709";
+    image.metadata.bitDepth = header.depth;
+    image.metadata.stored = image.metadata.oriented = image.size = header.size;
+    const auto [width, height] = header.size;
+    const unsigned rows = header.compression == 3 ? 16 : 1;
+    const unsigned count = (height + rows - 1) / rows;
+    if (input.remaining() < std::uint64_t(count) * 17)
+        throw Failure(Error::corrupt);
+    const auto start = input.position() + 8ull * count;
+    const auto end = input.position() + input.remaining();
+    std::vector<std::uint64_t> offsets(count);
+    for (auto& offset : offsets) {
+        offset = input.little32();
+        offset |= std::uint64_t(input.little32()) << 32;
+        if (offset < start || offset > end - 8)
+            throw Failure(Error::corrupt);
+    }
+    if (options.metadataOnly)
+        return image;
+    const Region view = viewOf(header.size, options);
+    image.area = view;
+    Canvas canvas(context.factory, view.size, 8, GUID_WICPixelFormat64bppPRGBAHalf);
+    std::vector<BYTE> data, work;
+    for (unsigned i = 0; i < count; ++i) {
+        checkCancel(options);
+        const auto limit = header.decreasing ? (i ? offsets[i - 1] : end) : (i + 1 < count ? offsets[i + 1] : end);
+        const unsigned top = i * rows;
+        const unsigned bottom = std::min(height, top + rows);
+        if (offsets[i] + 9 > limit)
+            throw Failure(Error::corrupt);
+        if (bottom <= view.top || top >= view.top + view.size.height)
+            continue;
+        const std::size_t stride = std::size_t(width) * header.pixelBytes;
+        const auto expected = stride * (bottom - top);
+        input.seek(offsets[i]);
+        const auto yCoord = std::bit_cast<std::int32_t>(input.little32());
+        const unsigned packed = input.little32();
+        if (yCoord != std::int64_t(header.top) + top || !packed || input.position() + packed > limit ||
+            packed > expected || (!header.compression && packed != expected))
+            throw Failure(Error::corrupt);
+        data.resize(expected);
+        unpackExr(input, packed, data, work);
+        for (unsigned y = std::max(view.top, top); y < std::min(bottom, view.top + view.size.height); ++y) {
+            checkCancel(options);
+            auto* dest = canvas.row(y - view.top);
+            for (unsigned x = view.left; x < view.left + view.size.width; ++x) {
+                const auto* plane = data.data() + (y - top) * stride;
+                std::array<float, 4> pixel{0, 0, 0, 1};
+                for (const auto& channel : header.channels) {
+                    const auto* sample = plane + std::size_t(x) * channel.bytes;
+                    if (channel.bytes == 2) {
+                        std::uint16_t half{};
+                        std::memcpy(&half, sample, 2);
+                        pixel[channel.index] = fullFloat(half);
+                    } else
+                        std::memcpy(&pixel[channel.index], sample, 4);
+                    plane += std::size_t(width) * channel.bytes;
+                }
+                const auto rgb = toScRgb({pixel[0], pixel[1], pixel[2]}, header.primaries);
+                const std::array<std::uint16_t, 4> result{halfFloat(rgb[0]), halfFloat(rgb[1]), halfFloat(rgb[2]),
+                                                          halfFloat(std::clamp(pixel[3], 0.0f, 1.0f))};
+                std::memcpy(dest, result.data(), sizeof(result));
+                dest += sizeof(result);
+            }
+        }
+    }
+    const auto bitmap = canvas.finish();
+    scaleBitmap(context.factory, bitmap.get(), previewSize(view.size, 1, options), nullptr, image, options);
+    toneMap(image, Light::relative, options);
+    return image;
+}
+
+std::array<BYTE, 16> blockChannel(Reader& input, bool signedData)
+{
+    const auto endpoint = [signedData](BYTE byte) {
+        if (!signedData)
+            return int(byte);
+        return std::max(-127, int(std::bit_cast<std::int8_t>(byte)));
+    };
+    const int a = endpoint(input.byte()), b = endpoint(input.byte());
+    const int steps = a > b ? 7 : 5;
+    const auto encode = [signedData, steps](int sum) {
+        const int range = signedData ? 254 : 255;
+        const int value = signedData ? sum + 127 * steps : sum;
+        return BYTE((value * 255 + range * steps / 2) / (range * steps));
+    };
+    std::array<BYTE, 8> table{encode(a * steps), encode(b * steps), 0, 0, 0, 0, 0, 255};
+    for (int i = 1; i < steps; ++i)
+        table[unsigned(i + 1)] = encode((steps - i) * a + i * b);
+    std::uint64_t indices = input.little32();
+    indices |= std::uint64_t(input.little16()) << 32;
+    std::array<BYTE, 16> values{};
+    for (auto& value : values) {
+        value = table[indices & 7];
+        indices >>= 3;
+    }
+    return values;
+}
+
 using PictureReader = Picture (*)(const Context&);
 
 PictureReader readerFor(std::string_view signature, const std::wstring& suffix)
@@ -736,24 +1036,116 @@ PictureReader readerFor(std::string_view signature, const std::wstring& suffix)
         return readRadiance;
     if (signature.size() > 2 && signature[0] == 'P' &&
         (signature[2] == '\n' || signature[2] == ' ' || signature[2] == '\t' || signature[2] == '\r') &&
-        ((signature[1] >= '1' && signature[1] <= '7') || signature[1] == 'F' || signature[1] == 'f'))
+        std::string_view("1234567FfHh").find(signature[1]) != std::string_view::npos)
         return readNetpbm;
     return suffix == L".tga" ? readTga : nullptr;
 }
 
 }
 
+std::optional<Image> decodeBlockDds(HANDLE file, std::uint64_t bytes, const DecodeOptions& options)
+{
+    Reader input(file, bytes);
+    input.seek(4);
+    const unsigned header = input.little32(), flags = input.little32();
+    const unsigned height = input.little32();
+    const Size size{input.little32(), height};
+    input.seek(28);
+    const unsigned levels = std::max(1u, input.little32());
+    input.seek(76);
+    const unsigned pixelHeader = input.little32(), formatFlags = input.little32();
+    std::array<BYTE, 4> fourcc{};
+    input.read(fourcc);
+    const auto code = std::bit_cast<std::array<char, 4>>(fourcc);
+    const std::string_view tag(code.data(), code.size());
+    input.seek(108);
+    const unsigned caps = input.little32(), caps2 = input.little32();
+    input.seek(128);
+    unsigned channels{};
+    bool signedData{};
+    if (tag == "DX10") {
+        const unsigned format = input.little32();
+        if (format != 80 && format != 81 && format != 83 && format != 84)
+            return {};
+        channels = format >= 83 ? 2 : 1;
+        signedData = format == 81 || format == 84;
+        const unsigned dimension = input.little32(), misc = input.little32(), layers = input.little32();
+        input.skip(4);
+        if (!layers)
+            throw Failure(Error::corrupt);
+        if (dimension != 3 || (misc & 4) || layers != 1)
+            throw Failure(Error::unsupported);
+    } else if (tag == "ATI1" || tag == "BC4U" || tag == "BC4S")
+        channels = 1;
+    else if (tag == "ATI2" || tag == "BC5U" || tag == "BC5S")
+        channels = 2;
+    else
+        return {};
+    signedData |= tag == "BC4S" || tag == "BC5S";
+    if (header != 124 || pixelHeader != 32 || !(formatFlags & 4) || (flags & 0x1007) != 0x1007 || !(caps & 0x1000))
+        throw Failure(Error::corrupt);
+    if (caps2 & 0x20fe00)
+        throw Failure(Error::unsupported);
+    checkDimensions(size, maxRasterPixels);
+    if (std::cmp_greater(levels, std::bit_width(std::max(size.width, size.height))))
+        throw Failure(Error::corrupt);
+    const auto blocks = [](unsigned side) { return (std::max(side, 1u) + 3) / 4; };
+    std::uint64_t required{};
+    for (unsigned i = 0; i < levels; ++i)
+        required += std::uint64_t(blocks(size.width >> i)) * blocks(height >> i) * channels * 8;
+    if (required > input.remaining())
+        throw Failure(Error::corrupt);
+    Image image;
+    image.metadata.format = channels == 1 ? L"DDS (BC4" : L"DDS (BC5";
+    image.metadata.format += signedData ? L" SNORM)" : L" UNORM)";
+    image.metadata.stored = image.metadata.oriented = image.size = size;
+    if (options.metadataOnly)
+        return image;
+    const auto factory = imagingFactory();
+    const Region view = viewOf(size, options);
+    image.area = view;
+    Canvas canvas(factory.get(), view.size, 4, GUID_WICPixelFormat32bppBGR);
+    const auto data = input.position();
+    for (unsigned y = view.top & ~3u; y < view.top + view.size.height; y += 4) {
+        checkCancel(options);
+        const auto first = std::uint64_t(y / 4) * blocks(size.width) + view.left / 4;
+        input.seek(data + first * channels * 8);
+        for (unsigned x = view.left & ~3u; x < view.left + view.size.width; x += 4) {
+            const auto red = blockChannel(input, signedData);
+            const auto green = channels == 2 ? blockChannel(input, signedData) : red;
+            for (unsigned j = std::max(y, view.top); j < std::min(y + 4, view.top + view.size.height); ++j) {
+                auto* row = canvas.row(j - view.top);
+                for (unsigned i = std::max(x, view.left); i < std::min(x + 4, view.left + view.size.width); ++i) {
+                    auto* pixel = row + std::size_t(i - view.left) * 4;
+                    const unsigned index = (j - y) * 4 + i - x;
+                    pixel[0] = channels == 1 ? red[index] : 0;
+                    pixel[1] = green[index];
+                    pixel[2] = red[index];
+                    pixel[3] = 255;
+                }
+            }
+        }
+    }
+    const auto bitmap = canvas.finish();
+    scaleBitmap(factory.get(), bitmap.get(), previewSize(view.size, 1, options), nullptr, image, options);
+    return image;
+}
+
 std::optional<Image> decodePlain(HANDLE file, std::uint64_t bytes, std::string_view signature,
                                  const std::wstring& suffix, const DecodeOptions& options)
 {
+    const bool exr = signature.starts_with("\x76\x2f\x31\x01");
     const auto read = readerFor(signature, suffix);
-    if (!read)
+    if (!read && !exr)
         return {};
     const auto factory = imagingFactory();
     Reader input(file, bytes);
+    if (exr)
+        return readExr({input, factory.get(), options});
     const Picture picture = read({input, factory.get(), options});
     Image image;
     image.metadata.format = picture.format;
+    image.metadata.bitDepth = picture.bitDepth;
     image.metadata.stored = image.metadata.oriented = picture.size;
     ComPtr<IWICColorContext> profile;
     if (picture.profile.empty() || FAILED(factory->CreateColorContext(profile.put())) ||

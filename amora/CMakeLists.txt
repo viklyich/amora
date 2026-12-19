@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(amora VERSION 0.3.2 LANGUAGES C CXX RC)
+project(amora VERSION 0.4.2 LANGUAGES C CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "amora targets 64-bit Windows.")
@@ -29,32 +29,9 @@ FetchContent_MakeAvailable(libraw)
 
 file(GLOB_RECURSE raw_sources "${libraw_SOURCE_DIR}/src/*.cpp")
 list(FILTER raw_sources EXCLUDE REGEX "_ph\.cpp$")
-set(raw_process "${libraw_SOURCE_DIR}/src/postprocessing/dcraw_process.cpp")
-list(REMOVE_ITEM raw_sources "${raw_process}")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${raw_process}")
-file(READ "${raw_process}" raw_process_source)
-set(raw_process_transfer [=[    int rc = raw2image_ex(subtract_inline); // allocate imgdata.image and copy data!
-	if (rc != LIBRAW_SUCCESS)
-		return rc;]=])
-string(FIND "${raw_process_source}" "${raw_process_transfer}" raw_process_transfer_index)
-if(raw_process_transfer_index EQUAL -1)
-    message(FATAL_ERROR "LibRaw's sensor transfer has changed.")
-endif()
-string(REPLACE "../../internal/libraw_cxx_defs.h" "internal/libraw_cxx_defs.h" raw_process_source "${raw_process_source}")
-string(REPLACE "${raw_process_transfer}" "${raw_process_transfer}
-    if (imgdata.rawdata.raw_alloc) {
-      free(imgdata.rawdata.raw_alloc);
-      imgdata.rawdata.raw_alloc = nullptr;
-      imgdata.rawdata.raw_image = nullptr;
-      imgdata.rawdata.color3_image = nullptr;
-      imgdata.rawdata.color4_image = nullptr;
-      imgdata.rawdata.float_image = nullptr;
-      imgdata.rawdata.float3_image = nullptr;
-      imgdata.rawdata.float4_image = nullptr;
-    }" raw_process_source "${raw_process_source}")
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dcraw_process.cpp" CONTENT "${raw_process_source}")
-list(APPEND raw_sources "${CMAKE_CURRENT_BINARY_DIR}/dcraw_process.cpp")
+include(libraw/patch.cmake)
 add_library(raw STATIC ${raw_sources})
+target_include_directories(raw PRIVATE libraw)
 target_include_directories(raw SYSTEM PUBLIC "${libraw_SOURCE_DIR}")
 target_compile_definitions(raw PUBLIC LIBRAW_NODLL PRIVATE _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
 target_link_libraries(raw PRIVATE ws2_32)
@@ -79,20 +56,27 @@ FetchContent_Declare(zlib
     EXCLUDE_FROM_ALL SYSTEM)
 FetchContent_MakeAvailable(zlib)
 
-foreach(resource viewer.rc viewer.manifest codec.manifest)
-    configure_file(res/${resource}.in res/${resource} @ONLY)
+foreach(resource viewer codec)
+    configure_file(res/${resource}.manifest.in res/${resource}.manifest @ONLY)
+    set_source_files_properties(res/${resource}.rc PROPERTIES OBJECT_DEPENDS
+        "${CMAKE_CURRENT_BINARY_DIR}/res/${resource}.manifest;${CMAKE_CURRENT_SOURCE_DIR}/res/amora.ico")
 endforeach()
 
 add_library(qview_decode STATIC src/animation.cpp src/decode.cpp src/gain_map.cpp src/hdr.cpp src/hdr_png.cpp src/heic_hdr.cpp src/plain.cpp src/raster.cpp src/raw.cpp src/webp.cpp)
 target_link_libraries(qview_decode PUBLIC windowscodecs ole32 uuid mfplat mfuuid
     PRIVATE raw webpdemux webpdecoder ZLIB::ZLIBSTATIC)
-add_executable(amora WIN32 src/hdr_view.cpp src/update.cpp src/viewer.cpp "${CMAKE_CURRENT_BINARY_DIR}/res/viewer.rc")
+add_executable(amora WIN32 src/hdr_view.cpp src/update.cpp src/viewer.cpp res/viewer.rc)
 target_link_libraries(amora PRIVATE qview_decode shell32 user32 gdi32 dwmapi advapi32 d2d1 d3d11 dxgi winhttp)
 target_compile_definitions(amora PRIVATE "AMORA_VERSION=L\"${PROJECT_VERSION}\"")
 add_executable(amora-codec src/codec_main.cpp src/encode.cpp res/codec.rc)
 target_link_libraries(amora-codec PRIVATE qview_decode oleaut32 webp)
 target_include_directories(amora PRIVATE res "${CMAKE_CURRENT_BINARY_DIR}/res")
 target_include_directories(amora-codec PRIVATE res "${CMAKE_CURRENT_BINARY_DIR}/res")
+
+foreach(target amora amora-codec)
+    configure_file(res/version.rc.in res/${target}-version.rc @ONLY)
+    target_sources(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/res/${target}-version.rc")
+endforeach()
 
 foreach(target qview_decode amora amora-codec)
     if(MSVC)

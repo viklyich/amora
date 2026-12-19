@@ -309,18 +309,21 @@ bool extendedRange(IWICImagingFactory* factory, REFWICPixelFormatGUID format)
            (numbers == WICPixelFormatNumericRepresentationFloat || numbers == WICPixelFormatNumericRepresentationFixed);
 }
 
-void scaleExtended(IWICImagingFactory* factory, IWICBitmapSource* source, Size size, Image& image)
+void scaleExtended(IWICImagingFactory* factory, IWICBitmapSource* source, Size size, Image& image, bool scaled)
 {
     ComPtr<IWICFormatConverter> linear;
     ComPtr<IWICBitmapScaler> scaler;
     ComPtr<IWICFormatConverter> output;
-    check(factory->CreateFormatConverter(linear.put()));
-    check(linear->Initialize(source, GUID_WICPixelFormat64bppPRGBAHalf, WICBitmapDitherTypeNone, nullptr, 0,
-                             WICBitmapPaletteTypeCustom));
-    check(factory->CreateBitmapScaler(scaler.put()));
-    check(scaler->Initialize(linear.get(), size.width, size.height, WICBitmapInterpolationModeFant));
+    if (scaled) {
+        check(factory->CreateFormatConverter(linear.put()));
+        check(linear->Initialize(source, GUID_WICPixelFormat64bppPRGBAHalf, WICBitmapDitherTypeNone, nullptr, 0,
+                                 WICBitmapPaletteTypeCustom));
+        check(factory->CreateBitmapScaler(scaler.put()));
+        check(scaler->Initialize(linear.get(), size.width, size.height, WICBitmapInterpolationModeFant));
+        source = scaler.get();
+    }
     check(factory->CreateFormatConverter(output.put()));
-    check(output->Initialize(scaler.get(), GUID_WICPixelFormat64bppRGBAHalf, WICBitmapDitherTypeNone, nullptr, 0,
+    check(output->Initialize(source, GUID_WICPixelFormat64bppRGBAHalf, WICBitmapDitherTypeNone, nullptr, 0,
                              WICBitmapPaletteTypeCustom));
     image.hdr = true;
     image.opaque = false;
@@ -337,16 +340,16 @@ void scaleBitmap(IWICImagingFactory* factory, IWICBitmapSource* source, Size siz
     image.size = size;
     WICPixelFormatGUID format{};
     check(source->GetPixelFormat(&format));
-    if (extendedRange(factory, format)) {
-        scaleExtended(factory, source, size, image);
+    Size sourceSize;
+    check(source->GetSize(&sourceSize.width, &sourceSize.height));
+    const bool scaled = sourceSize != size;
+    if (extendedRange(factory, format) || (format == GUID_WICPixelFormat32bppRGBE && options.wantsHdr())) {
+        scaleExtended(factory, source, size, image, scaled);
         return;
     }
     image.pixels.resize(bufferBytes(size));
-    Size sourceSize;
-    check(source->GetSize(&sourceSize.width, &sourceSize.height));
     image.opaque = format == GUID_WICPixelFormat24bppBGR || format == GUID_WICPixelFormat24bppRGB ||
                    format == GUID_WICPixelFormat32bppBGR || format == GUID_WICPixelFormat8bppGray;
-    const bool scaled = sourceSize != size;
     const bool convertLast = scaled && (image.opaque || format == GUID_WICPixelFormat32bppBGRA);
 
     ComPtr<IWICColorTransform> color;
@@ -455,8 +458,8 @@ ComPtr<IWICBitmap> withAlpha(IWICImagingFactory* factory, IWICBitmapFrameDecode*
     return merged;
 }
 
-Image decodeFrame(const Codec& codec, const std::wstring& path, std::string_view signature,
-                  const std::optional<PngColor>& png, const DecodeOptions& options)
+Image decodeFrame(const Codec& codec, const std::wstring& path, HANDLE file, std::uint64_t bytes,
+                  std::string_view signature, const std::optional<PngColor>& png, const DecodeOptions& options)
 {
     auto factory = imagingFactory();
     ComPtr<IWICStream> stream;
@@ -518,8 +521,14 @@ Image decodeFrame(const Codec& codec, const std::wstring& path, std::string_view
         image.metadata.colorSpace = L"sRGB";
         primaries = 1;
     }
+    std::optional<JpegGain> gain;
+    if (codec.decoder == CLSID_WICJpegDecoder && (options.metadataOnly || options.wantsHdr()))
+        gain = jpegGain(file, bytes, orientation, image.metadata, options);
     if (options.metadataOnly && !extendedRange(factory.get(), format)) {
         image.size = image.metadata.oriented;
+        if (codec.missing == Error::needsHevc)
+            applyHeicGainMap(factory.get(), frame.get(), frame.get(), reader.get(), image.size, primaries, image,
+                             options);
         return image;
     }
 
@@ -557,7 +566,7 @@ Image decodeFrame(const Codec& codec, const std::wstring& path, std::string_view
     if (png)
         scaleHdrPng(factory.get(), source, region, *png, image, options);
     else
-        scaleBitmap(factory.get(), source, region, profile.get(), image, options);
+        scaleBitmap(factory.get(), source, region, gain && primaries ? nullptr : profile.get(), image, options);
     if (image.hdr) {
         const bool relative = codec.decoder == CLSID_WICTiffDecoder || codec.decoder == CLSID_WICBmpDecoder;
         toneMap(image, heif || png ? Light::absolute : relative ? Light::relative : Light::either, options);
@@ -575,8 +584,8 @@ Image decodeFrame(const Codec& codec, const std::wstring& path, std::string_view
         image.opaque = false;
     }
     applyOrientation(image, orientation, options);
-    if (options.headroom && codec.decoder == CLSID_WICJpegDecoder)
-        applyGainMap(path, orientation, image, options);
+    if (gain)
+        applyGainMap(*gain, primaries, image, options);
     return image;
 }
 
@@ -609,9 +618,13 @@ std::optional<Image> decodeRaster(const std::wstring& path, HANDLE file, std::ui
     const auto codec = codecFor(file, bytes, signature, rawCandidate);
     if (!codec)
         return {};
+    if (codec->decoder == CLSID_WICDdsDecoder) {
+        if (auto image = decodeBlockDds(file, bytes, options))
+            return image;
+    }
     try {
         const auto png = codec->decoder == CLSID_WICPngDecoder ? pngColor(file, bytes, options) : std::nullopt;
-        return decodeFrame(*codec, path, signature, png, options);
+        return decodeFrame(*codec, path, file, bytes, signature, png, options);
     } catch (const Failure& failure) {
         if (failure.code == Error::corrupt &&
             ((codec->missing == Error::needsHevc && !videoDecoderInstalled(MFVideoFormat_HEVC)) ||

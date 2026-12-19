@@ -1,0 +1,28 @@
+@jpegStart@
+        if (cr2_slice[0])
+        {
+          const INT64 sliceSize = INT64(cr2_slice[1]) * raw_height;
+          const INT64 offset = INT64(jrow) * jwide + jcol;
+          const int slice = int(MIN(offset / sliceSize, cr2_slice[0]));
+          const int span = cr2_slice[1 + (slice == cr2_slice[0])];
+          if (!span)
+            throw LIBRAW_EXCEPTION_IO_CORRUPT;
+          const INT64 local = offset - slice * sliceSize;
+          const int x = int(local % span);
+          const INT64 start = INT64(slice) * cr2_slice[1] + x;
+          if (local / span > raw_height || start > INT_MAX - 1)
+            throw LIBRAW_EXCEPTION_IO_CORRUPT;
+          row = int(local / span);
+          col = int(start);
+          const int run = MIN(jwide - jcol, span - x);
+          if (raw_width != 3984 && row < raw_height && start + run <= raw_width)
+          {
+            ushort* dest = &RAW(row, col);
+            for (int k = 0; k < run; ++k)
+              dest[k] = curve[*rp++];
+            jcol += run - 1;
+            continue;
+          }
+        }
+        val = curve[*rp++];
+@code@

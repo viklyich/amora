@@ -1,15 +1,4 @@
 #include <windows.h>
-1 RT_MANIFEST "viewer.manifest"
-101 ICON "amora.ico"
-
-200 DIALOGEX 0, 0, 280, 120
-STYLE DS_MODALFRAME | DS_SHELLFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "File Info"
-FONT 9, "Segoe UI", 400, 0, 1
-BEGIN
-    EDITTEXT 201, 12, 12, 256, 80, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | NOT WS_BORDER
-    DEFPUSHBUTTON "OK", IDOK, 218, 100, 50, 14
-END
 
 1 VERSIONINFO
 FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
@@ -21,9 +10,9 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "FileDescription", "amora"
+            VALUE "FileDescription", "@target@"
             VALUE "FileVersion", "@PROJECT_VERSION@"
-            VALUE "OriginalFilename", "amora.exe"
+            VALUE "OriginalFilename", "@target@.exe"
             VALUE "ProductName", "amora"
             VALUE "ProductVersion", "@PROJECT_VERSION@"
         END

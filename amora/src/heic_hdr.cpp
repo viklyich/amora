@@ -44,16 +44,7 @@ public:
     }
 };
 
-struct Curve {
-    float low{}, high{}, gamma{}, base{}, alternate{};
-};
-
-struct Gain {
-    std::array<Curve, 3> channels{};
-    float capacityLow{}, capacityHigh{};
-    unsigned components{1};
-    bool apple{};
-};
+}
 
 std::optional<Gain> adaptiveGain(Bytes bytes)
 {
@@ -96,6 +87,8 @@ std::optional<Gain> adaptiveGain(Bytes bytes)
     }
     return map;
 }
+
+namespace {
 
 std::optional<Gain> appleGain(Bytes bytes)
 {
@@ -178,7 +171,7 @@ struct GainPixels {
     }
 };
 
-GainPixels readAdaptive(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame, unsigned channels)
+GainPixels readChainedGain(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame, unsigned channels)
 {
     GainPixels map{.size = {}, .pixels = {}, .channels = channels};
     check(frame->GetSize(&map.size.width, &map.size.height));
@@ -234,11 +227,9 @@ float gainAt(const Gain& gain, float code, unsigned channel, float weight)
     return std::exp2(weight * std::lerp(curve.low, curve.high, std::pow(code, 1 / curve.gamma)));
 }
 
-void renderGain(const Gain& gain, const GainPixels& map, float headroom, unsigned primaries, Image& image,
+void renderGain(const Gain& gain, const GainPixels& map, float weight, unsigned primaries, Image& image,
                 const DecodeOptions& options)
 {
-    const float weight =
-        std::clamp((std::log2(headroom) - gain.capacityLow) / (gain.capacityHigh - gain.capacityLow), 0.0f, 1.0f);
     std::array<float, 256> light{};
     for (unsigned i = 0; i < light.size(); ++i)
         light[i] = linearSrgb(float(i) / 255);
@@ -284,6 +275,26 @@ bool matches(Bytes bytes, std::size_t start, std::span<const float> values)
     return true;
 }
 
+bool srgbCurve(Bytes transfer)
+{
+    const unsigned type = integer(transfer, 0, 4);
+    if (type == 0x63757276) {
+        const unsigned count = integer(transfer, 8, 4);
+        if (count < 256 || count > 4096 || 12 + count * 2 > transfer.size())
+            return false;
+        for (unsigned i = 0; i < count; ++i) {
+            const float expected = linearSrgb(float(i) / float(count - 1)) * 65535;
+            if (std::abs(float(integer(transfer, 12 + i * 2, 2)) - expected) > 1)
+                return false;
+        }
+        return true;
+    }
+    constexpr std::array curve{2.4f, 1 / 1.055f, 0.055f / 1.055f, 1 / 12.92f, 0.04045f};
+    const unsigned function = integer(transfer, 8, 2);
+    return type == 0x70617261 && (function == 3 || (function == 4 && matches(transfer, 32, std::array{0.0f, 0.0f}))) &&
+           matches(transfer, 12, curve);
+}
+
 unsigned rgbProfile(const std::array<Bytes, 3>& xyz, const std::array<Bytes, 3>& transfer)
 {
     constexpr std::array<std::array<float, 3>, 3> p3{
@@ -291,11 +302,9 @@ unsigned rgbProfile(const std::array<Bytes, 3>& xyz, const std::array<Bytes, 3>&
         {{0.51512f, 0.24120f, -0.00105f}, {0.29198f, 0.69224f, 0.04188f}, {0.15710f, 0.06657f, 0.78407f}}};
     constexpr std::array<std::array<float, 3>, 3> srgb{
         {{0.43607f, 0.22249f, 0.01392f}, {0.38506f, 0.71690f, 0.09708f}, {0.14308f, 0.06061f, 0.71410f}}};
-    constexpr std::array curve{2.4f, 1 / 1.055f, 0.055f / 1.055f, 1 / 12.92f, 0.04045f};
     bool isP3 = true, isSrgb = true;
     for (std::size_t i = 0; i < xyz.size(); ++i) {
-        if (integer(transfer[i], 0, 4) != 0x70617261 || integer(transfer[i], 8, 2) != 3 ||
-            !matches(transfer[i], 12, curve) || integer(xyz[i], 0, 4) != 0x58595a20)
+        if (!srgbCurve(transfer[i]) || integer(xyz[i], 0, 4) != 0x58595a20)
             return 0;
         isP3 &= matches(xyz[i], 8, p3[i]);
         isSrgb &= matches(xyz[i], 8, srgb[i]);
@@ -369,38 +378,33 @@ bool applyHeicGainMap(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame,
     auto gain = adaptiveGain(adaptive.bytes());
     ComPtr<IWICBitmapFrameDecode> auxiliary;
     ComPtr<FrameTransform> transform;
-    const bool wantsHdr = bool(options.headroom);
-    if (gain) {
-        image.metadata.dynamicRange = L"Adaptive HDR gain map";
-        if (!wantsHdr)
-            return false;
-        ComPtr<FrameChain> chain;
-        UINT count{};
-        if (FAILED(frame->QueryInterface(frameChainId, reinterpret_cast<void**>(chain.put()))) ||
-            FAILED(chain->GetChainedFrameCount(gainChain, &count)) || !count ||
-            FAILED(chain->GetChainedFrame(gainChain, 0, auxiliary.put())))
-            gain.reset();
-    }
     if (!gain) {
         const Property maker(reader, L"/ifd/exif/{ushort=37500}");
         gain = appleGain(maker.bytes());
-        auto format = gainFormat;
-        if (!gain || FAILED(frame->QueryInterface(frameTransformId, reinterpret_cast<void**>(transform.put()))) ||
-            FAILED(transform->GetClosestPixelFormat(&format)) || format != gainFormat)
-            return false;
-        image.metadata.dynamicRange = L"Apple HDR gain map";
-        if (!wantsHdr)
+        if (!gain)
             return false;
     }
-    if (!primaries)
+    ComPtr<FrameChain> chain;
+    UINT count{};
+    if (FAILED(frame->QueryInterface(frameChainId, reinterpret_cast<void**>(chain.put()))) ||
+        FAILED(chain->GetChainedFrameCount(gainChain, &count)) || !count ||
+        FAILED(chain->GetChainedFrame(gainChain, 0, auxiliary.put()))) {
+        auto format = gainFormat;
+        if (!gain->apple ||
+            FAILED(frame->QueryInterface(frameTransformId, reinterpret_cast<void**>(transform.put()))) ||
+            FAILED(transform->GetClosestPixelFormat(&format)) || format != gainFormat)
+            return false;
+    }
+    image.metadata.dynamicRange = gain->apple ? L"Apple HDR gain map" : L"Adaptive HDR gain map";
+    if (!primaries || options.metadataOnly || !options.wantsHdr())
         return false;
-    const float headroom = options.headroom();
-    if (!(headroom > 1) || std::log2(headroom) <= gain->capacityLow)
+    const float weight = gainWeight(gain->capacityLow, gain->capacityHigh, options);
+    if (weight <= 0)
         return false;
     GainPixels map;
     try {
-        map = gain->apple ? readApple(transform.get(), image.metadata.oriented)
-                          : readAdaptive(factory, auxiliary.get(), gain->components);
+        map = auxiliary ? readChainedGain(factory, auxiliary.get(), gain->components)
+                        : readApple(transform.get(), image.metadata.oriented);
     } catch (const Failure& failure) {
         checkCancel(options);
         if (failure.code != Error::corrupt && failure.code != Error::unsupported)
@@ -408,7 +412,7 @@ bool applyHeicGainMap(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame,
         return false;
     }
     scaleBitmap(factory, source, target, nullptr, image, options);
-    renderGain(*gain, map, headroom, primaries, image, options);
+    renderGain(*gain, map, weight, primaries, image, options);
     return true;
 }
 

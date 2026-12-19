@@ -1,0 +1,27 @@
+#include "parallel.h"
+
+@ahdStart@
+    cielab(nullptr, nullptr);
+    border_interpolate(5);
+    constexpr int step = LIBRAW_AHD_TILE - 6;
+    const int rows = (height - 7 + step - 1) / step;
+    const int lanes = qview::laneCount((rows + 1) / 2);
+    auto buffers = malloc_omp_buffers(lanes, 26 * LIBRAW_AHD_TILE * LIBRAW_AHD_TILE);
+    for (int parity = 0; parity < 2; ++parity) {
+        qview::parallelRaw(lanes, (rows + 1 - parity) / 2, [&](int index, int lane) {
+            const int top = 2 + (2 * index + parity) * step;
+            char* buffer = buffers[lane];
+@ahdBuffers@
+            for (int left = 2; left < width - 5; left += step) {
+                if (callbacks.progress_cb && callbacks.progress_cb(callbacks.progresscb_data,
+                        LIBRAW_PROGRESS_INTERPOLATE, top - 2, height - 7))
+                    throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
+                ahd_interpolate_green_h_and_v(top, left, rgb);
+                ahd_interpolate_r_and_b_and_convert_to_cielab(top, left, rgb, lab);
+                ahd_interpolate_build_homogeneity_map(top, left, lab, homo);
+                ahd_interpolate_combine_homogeneous_pixels(top, left, rgb, homo);
+            }
+        });
+    }
+    free_omp_buffers(buffers, lanes);
+}

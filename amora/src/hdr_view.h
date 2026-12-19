@@ -4,8 +4,6 @@
 
 namespace qview {
 
-constexpr float scRgbWhite = 80;
-
 struct DisplayRange {
     bool hdr{};
     float white{scRgbWhite};

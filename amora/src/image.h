@@ -29,6 +29,7 @@ struct FileRevision {
     std::uint64_t volume{};
     std::uint64_t idLow{};
     std::uint64_t idHigh{};
+    std::uint64_t bytes{};
     std::int64_t written{};
     std::int64_t changed{};
     bool operator==(const FileRevision&) const = default;
@@ -61,6 +62,8 @@ struct Tone {
     float peak{};
 };
 
+struct RawCalibration;
+
 struct Image {
     Metadata metadata;
     Size size;
@@ -70,6 +73,7 @@ struct Image {
     bool hdr{};
     Tone tone{};
     std::optional<FileRevision> revision;
+    std::shared_ptr<const RawCalibration> raw;
 };
 
 enum class Error {
@@ -81,6 +85,7 @@ enum class Error {
     cancelled,
     outputExists,
     outputFormat,
+    needsHdr,
     writeFailed,
     system,
     needsHeif,
@@ -102,6 +107,10 @@ struct DecodeOptions {
     std::function<float()> headroom = nullptr;
     float white{1};
     bool metadataOnly{};
+    std::shared_ptr<const RawCalibration> raw = nullptr;
+    bool preserveHdr{};
+
+    bool wantsHdr() const { return preserveHdr || bool(headroom); }
 };
 
 class Animation {

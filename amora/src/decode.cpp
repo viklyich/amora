@@ -113,6 +113,8 @@ std::wstring describeError(Error code)
         return L"The output already exists.";
     case Error::outputFormat:
         return L"Choose a .png, .jpg, .jpeg, or .webp output file.";
+    case Error::needsHdr:
+        return L"No supported HDR pixels were decoded. Remove --hdr to export SDR.";
     case Error::writeFailed:
         return L"The output could not be written.";
     case Error::system:
@@ -272,12 +274,13 @@ std::wstring modifiedLabel(HANDLE file)
     return std::wstring(date) + L" " + time;
 }
 
-std::optional<FileRevision> revisionOf(HANDLE file)
+std::optional<FileRevision> revisionOf(HANDLE file, std::uint64_t bytes)
 {
     FILE_BASIC_INFO times{};
     if (!GetFileInformationByHandleEx(file, FileBasicInfo, &times, sizeof(times)))
         return {};
-    FileRevision revision{.written = times.LastWriteTime.QuadPart, .changed = times.ChangeTime.QuadPart};
+    FileRevision revision{
+        .bytes = bytes, .written = times.LastWriteTime.QuadPart, .changed = times.ChangeTime.QuadPart};
     FILE_ID_INFO identity{};
     if (GetFileInformationByHandleEx(file, FileIdInfo, &identity, sizeof(identity))) {
         revision.volume = identity.VolumeSerialNumber;
@@ -329,15 +332,10 @@ public:
     std::uint64_t bytes() const { return bytes_; }
     std::string_view signature() const { return {header_.data(), read_}; }
 
-    std::vector<std::uint8_t> contents(std::uint64_t limit = maxFileBytes) const
+    std::vector<std::uint8_t> contents() const
     {
-        const LARGE_INTEGER start{};
-        if (!SetFilePointerEx(file_.get(), start, nullptr, FILE_BEGIN))
-            throw Failure(Error::unreadable);
-        std::vector<std::uint8_t> data(std::size_t{std::min(bytes_, limit)});
-        DWORD read{};
-        if (!ReadFile(file_.get(), data.data(), DWORD(data.size()), &read, nullptr) || read != data.size())
-            throw Failure(Error::unreadable);
+        std::vector<std::uint8_t> data(std::size_t{bytes_});
+        readAt(file_.get(), 0, data);
         return data;
     }
 };
@@ -361,10 +359,11 @@ bool isWebp(std::string_view signature)
 
 Error unrecognizedFormat(const std::wstring& suffix)
 {
-    constexpr std::array suffixes{
-        L".png", L".jpg",  L".jpeg", L".jpe",  L".jfif", L".jfi", L".bmp",  L".dib", L".gif", L".tif", L".tiff",
-        L".ico", L".webp", L".apng", L".heic", L".heif", L".hif", L".avif", L".jxl", L".jxr", L".wdp", L".hdp",
-        L".dds", L".psd",  L".psb",  L".qoi",  L".pbm",  L".pgm", L".ppm",  L".pnm", L".pam", L".pfm", L".hdr"};
+    constexpr std::array suffixes{L".png",  L".jpg",  L".jpeg", L".jpe",  L".jfif", L".jfi",  L".bmp",
+                                  L".dib",  L".gif",  L".tif",  L".tiff", L".ico",  L".webp", L".apng",
+                                  L".heic", L".heif", L".hif",  L".avif", L".jxl",  L".jxr",  L".wdp",
+                                  L".hdp",  L".dds",  L".psd",  L".psb",  L".qoi",  L".pbm",  L".pgm",
+                                  L".ppm",  L".pnm",  L".pam",  L".pfm",  L".phm",  L".hdr",  L".exr"};
     return std::ranges::find(suffixes, suffix) == suffixes.end() ? Error::unsupported : Error::corrupt;
 }
 
@@ -387,6 +386,7 @@ Image decode(const std::wstring& path, const DecodeOptions& options)
     const auto signature = input.signature();
     const auto suffix = extension(path);
     const auto raw = rawFormat(signature, suffix);
+    const auto revision = revisionOf(input.handle(), input.bytes());
     Image image;
     if (isWebp(signature))
         image = decodeWebp(input.contents(), options);
@@ -395,19 +395,24 @@ Image decode(const std::wstring& path, const DecodeOptions& options)
     else if (auto plain = decodePlain(input.handle(), input.bytes(), signature, suffix, options))
         image = std::move(*plain);
     else if (!raw.empty())
-        image = decodeRaw(native, raw, options);
+        image = decodeRaw(native, raw, options, revision);
     else
         throw Failure(unrecognizedFormat(suffix));
     checkCancel(options);
     image.metadata.fileBytes = input.bytes();
     image.metadata.modified = modifiedLabel(input.handle());
-    image.revision = revisionOf(input.handle());
+    image.revision = revision;
     return image;
 }
 
-std::vector<std::uint8_t> readFile(const std::wstring& native, std::uint64_t limit)
+void readAt(HANDLE file, std::uint64_t offset, std::span<BYTE> bytes)
 {
-    return InputFile(native).contents(limit);
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(offset);
+    DWORD read{};
+    if (!SetFilePointerEx(file, position, nullptr, FILE_BEGIN) ||
+        !ReadFile(file, bytes.data(), DWORD(bytes.size()), &read, nullptr) || read != bytes.size())
+        throw Failure(Error::unreadable);
 }
 
 std::unique_ptr<Animation> openAnimation(const std::wstring& path)

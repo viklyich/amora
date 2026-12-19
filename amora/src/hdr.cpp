@@ -7,19 +7,22 @@
 #include <cstring>
 
 namespace qview {
-namespace {
-
-using Pixel = std::array<std::uint16_t, 4>;
 
 float fullFloat(std::uint16_t half)
 {
     const std::uint32_t magnitude = half & 0x7fff;
-    if (magnitude >= 0x7c00)
+    if (magnitude > 0x7c00)
+        return 0;
+    if (magnitude == 0x7c00)
         return half & 0x8000 ? -65504.0f : 65504.0f;
     const float value =
         magnitude < 0x400 ? float(magnitude) * 0x1p-24f : std::bit_cast<float>((magnitude << 13) + 0x38000000);
     return half & 0x8000 ? -value : value;
 }
+
+namespace {
+
+using Pixel = std::array<std::uint16_t, 4>;
 
 float brightest(const Pixel& pixel)
 {
@@ -106,22 +109,33 @@ std::uint16_t halfFloat(float value)
     return std::uint16_t(sign | (mantissa >> (126 - (magnitude >> 23))));
 }
 
+float gainWeight(float low, float high, const DecodeOptions& options)
+{
+    if (options.preserveHdr)
+        return 1;
+    const float headroom = options.headroom();
+    return headroom > 1 ? std::clamp((std::log2(headroom) - low) / (high - low), 0.0f, 1.0f) : 0;
+}
+
 void toneMap(Image& image, Light light, const DecodeOptions& options)
 {
-    constexpr float referenceWhite = 203.0f / 80.0f;
+    constexpr float referenceWhite = referenceWhiteNits / scRgbWhite;
     auto& pixels = image.pixels;
     image.tone = options.tone;
-    if (image.tone.white <= 0) {
+    if (options.preserveHdr && light != Light::either)
+        image.tone.white = light == Light::absolute ? referenceWhite : 1;
+    else if (image.tone.white <= 0) {
         const auto [luminance, channel] = measurePeaks(pixels);
         const bool absolute = light == Light::absolute || (light == Light::either && luminance > 1);
         image.tone.white = absolute ? referenceWhite : 1;
-        image.tone.peak = (luminance > image.tone.white ? channel : luminance) / image.tone.white;
+        const bool useChannel = luminance > image.tone.white || (options.headroom && light != Light::either);
+        image.tone.peak = (useChannel ? channel : luminance) / image.tone.white;
     }
     const float scale = 1 / image.tone.white;
     const float peak = image.tone.peak;
     const float target = peak > 1 && options.headroom ? options.headroom() : 1;
-    const bool compress = peak > target;
-    const bool keep = target > 1;
+    const bool compress = !options.preserveHdr && peak > target;
+    const bool keep = options.preserveHdr || target > 1;
     const float knee = target * 0.7f;
     const float span = target - knee;
     const float reach = (peak - knee) / span;
@@ -160,7 +174,8 @@ void toneMap(Image& image, Light light, const DecodeOptions& options)
     if (keep)
         image.opaque = opaque;
     if (peak > 1) {
-        image.metadata.format += L", HDR";
+        if (!image.metadata.format.ends_with(L" HDR"))
+            image.metadata.format += L", HDR";
         if (image.metadata.dynamicRange.empty())
             image.metadata.dynamicRange = L"HDR";
     }

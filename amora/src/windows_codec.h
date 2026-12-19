@@ -98,8 +98,10 @@ std::size_t bufferBytes(Size size, unsigned bytesPerPixel = 4);
 ComPtr<IWICImagingFactory> imagingFactory();
 std::optional<Image> decodeRaster(const std::wstring& path, HANDLE file, std::uint64_t bytes,
                                   std::string_view signature, bool rawCandidate, const DecodeOptions& options);
-Image decodeRaw(const std::wstring& path, const std::wstring& format, const DecodeOptions& options);
+Image decodeRaw(const std::wstring& path, const std::wstring& format, const DecodeOptions& options,
+                const std::optional<FileRevision>& revision);
 Image decodeWebp(std::span<const std::uint8_t> contents, const DecodeOptions& options);
+std::optional<Image> decodeBlockDds(HANDLE file, std::uint64_t bytes, const DecodeOptions& options);
 std::unique_ptr<Animation> animateGif(std::vector<std::uint8_t> contents);
 std::unique_ptr<Animation> animateWebp(std::vector<std::uint8_t> contents);
 std::optional<Image> decodePlain(HANDLE file, std::uint64_t bytes, std::string_view signature,
@@ -122,10 +124,37 @@ ComPtr<IWICColorTransform> colorTransform(IWICImagingFactory* factory, IWICBitma
 unsigned number(IWICMetadataQueryReader* reader, const wchar_t* key);
 void setExposure(Metadata& metadata, double seconds);
 std::uint16_t halfFloat(float value);
+float fullFloat(std::uint16_t half);
+constexpr float referenceWhiteNits = 203;
+constexpr float scRgbWhite = 80;
+constexpr float pqMaximumNits = 10'000;
+constexpr float pqM1 = 2610.0f / 16384;
+constexpr float pqM2 = 2523.0f / 32;
+constexpr float pqC1 = 3424.0f / 4096;
+constexpr float pqC2 = 2413.0f / 128;
+constexpr float pqC3 = 2392.0f / 128;
 float linearSrgb(float encoded);
 std::array<float, 3> toScRgb(std::array<float, 3> rgb, unsigned primaries);
 void toneMap(Image& image, Light light, const DecodeOptions& options);
-void applyGainMap(const std::wstring& path, unsigned orientation, Image& image, const DecodeOptions& options);
+float gainWeight(float low, float high, const DecodeOptions& options);
+struct Gain {
+    struct Curve {
+        float low{}, high{}, gamma{}, base{}, alternate{};
+    };
+    std::array<Curve, 3> channels{};
+    float capacityLow{}, capacityHigh{};
+    unsigned components{1};
+    bool apple{};
+};
+std::optional<Gain> adaptiveGain(std::span<const BYTE> bytes);
+struct JpegGain {
+    Gain gain;
+    Image image;
+    float weight{};
+};
+std::optional<JpegGain> jpegGain(HANDLE file, std::uint64_t bytes, unsigned orientation, Metadata& metadata,
+                                 const DecodeOptions& options);
+void applyGainMap(const JpegGain& map, unsigned primaries, Image& image, const DecodeOptions& options);
 struct PngColor {
     unsigned primaries;
     unsigned transfer;
@@ -144,6 +173,6 @@ bool applyHeicGainMap(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame,
                       IWICMetadataQueryReader* reader, Size target, unsigned primaries, Image& image,
                       const DecodeOptions& options);
 Image decodeJpeg(std::span<const std::uint8_t> contents, const DecodeOptions& options);
-std::vector<std::uint8_t> readFile(const std::wstring& native, std::uint64_t limit = maxFileBytes);
+void readAt(HANDLE file, std::uint64_t offset, std::span<BYTE> bytes);
 
 }
